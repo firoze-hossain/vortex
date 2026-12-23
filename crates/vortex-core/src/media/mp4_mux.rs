@@ -1125,7 +1125,7 @@ pub fn mux_video_and_audio(video_path: &Path, audio_path: &Path, output_path: &P
     }
 
     let tmp_out = output_path.with_extension("vortexff.mp4");
-    for bin in ["ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+    if let Some(bin) = crate::media::tools::find_ffmpeg() {
         if let Ok(out) = Command::new(bin)
             .args([
                 "-y",

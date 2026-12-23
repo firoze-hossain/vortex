@@ -205,10 +205,11 @@ fn write_simple<W: Write>(writer: &mut W, msg_id: u8) -> std::io::Result<()> {
     writer.write_all(&[msg_id])
 }
 
-/// Builds a BEP-0010 extended handshake advertising `ut_metadata` (local id = 1).
+/// Builds a BEP-0010 extended handshake advertising `ut_metadata` (id = 1) and `ut_pex` (id = 2).
 pub fn build_extended_handshake() -> PeerMessage {
     let mut m = BTreeMap::new();
     m.insert(b"ut_metadata".to_vec(), Value::Integer(1));
+    m.insert(b"ut_pex".to_vec(), Value::Integer(2));
     let mut root = BTreeMap::new();
     root.insert(b"m".to_vec(), Value::Dict(m));
     root.insert(b"v".to_vec(), Value::Bytes(b"Vortex Studio 2.0".to_vec()));
@@ -216,6 +217,36 @@ pub fn build_extended_handshake() -> PeerMessage {
         ext_id: 0,
         payload: Value::Dict(root).encode(),
     }
+}
+
+/// Parses BEP-0011 `ut_pex` payload to extract added IPv4 and IPv6 peer socket addresses.
+pub fn parse_pex_message(payload: &[u8]) -> Vec<std::net::SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    let mut out = Vec::new();
+    let Ok(val) = Value::decode(payload) else {
+        return out;
+    };
+    if let Some(added) = val.dict_get("added").and_then(|v| v.as_bytes()) {
+        for chunk in added.chunks_exact(6) {
+            let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+            let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+            if port > 0 && !ip.is_unspecified() {
+                out.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+            }
+        }
+    }
+    if let Some(added6) = val.dict_get("added6").and_then(|v| v.as_bytes()) {
+        for chunk in added6.chunks_exact(18) {
+            let mut segs = [0u8; 16];
+            segs.copy_from_slice(&chunk[0..16]);
+            let ip = Ipv6Addr::from(segs);
+            let port = u16::from_be_bytes([chunk[16], chunk[17]]);
+            if port > 0 && !ip.is_unspecified() {
+                out.push(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)));
+            }
+        }
+    }
+    out
 }
 
 /// Builds a BEP-0009 `ut_metadata` request message for piece `piece_idx`.

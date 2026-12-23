@@ -1801,6 +1801,8 @@ name = "vortex-app"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "minreq",
+ "serde_json",
  "softbuffer",
  "vortex-core",
  "vortex-ui",

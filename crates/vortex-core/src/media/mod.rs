@@ -5,6 +5,7 @@ pub mod hls;
 pub mod mp4_mux;
 pub mod preview;
 pub mod sniffer;
+pub mod tools;
 
 pub use hls::{HlsPlaylist, HlsSegment, HlsStreamVariant};
 pub use mp4_mux::{mux_fmp4_files, mux_video_and_audio};

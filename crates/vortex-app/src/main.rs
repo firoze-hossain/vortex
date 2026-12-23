@@ -3,6 +3,7 @@
 //! Real URL Video Previewer, and Browser Extension Bridge.
 
 pub mod clipboard;
+pub mod integration;
 pub mod png;
 pub mod sample;
 
@@ -39,6 +40,42 @@ fn main() {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
+        return;
+    }
+
+    if args.iter().any(|a| a == "--native-messaging") {
+        integration::run_native_messaging_host();
+        return;
+    }
+
+    if args.iter().any(|a| a == "--setup-tools") {
+        println!("[*] Checking managed yt-dlp and ffmpeg...");
+        match vortex_core::media::tools::ensure_yt_dlp() {
+            Ok(p) => println!("[+] yt-dlp ready: {}", p.display()),
+            Err(e) => eprintln!("[-] yt-dlp setup failed: {}", e),
+        }
+        match vortex_core::media::tools::find_ffmpeg() {
+            Some(p) => println!("[+] ffmpeg ready: {}", p.display()),
+            None => println!("[!] ffmpeg not found (pure-Rust MP4 muxer is active; install ffmpeg for non-MP4 muxing)"),
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--install-integration") {
+        let ext_id = args
+            .iter()
+            .position(|a| a == "--ext-id")
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.as_str())
+            .or_else(|| option_env!("VORTEX_CHROME_EXT_ID"));
+        match integration::install_os_integration(ext_id) {
+            Ok(notes) => {
+                for n in notes {
+                    println!("[+] {}", n);
+                }
+            }
+            Err(e) => eprintln!("[-] Integration install failed: {}", e),
+        }
         return;
     }
 
@@ -238,6 +275,16 @@ fn main() {
                 }
             }
         }
+    }
+
+    // Background check: ensure managed yt-dlp is provisioned if missing (non-blocking)
+    if !is_demo && vortex_core::media::tools::find_yt_dlp().is_none() {
+        thread::Builder::new()
+            .name("vortex-tool-setup".into())
+            .spawn(|| {
+                let _ = vortex_core::media::tools::ensure_yt_dlp();
+            })
+            .ok();
     }
 
     run_desktop_gui(engine, is_demo);

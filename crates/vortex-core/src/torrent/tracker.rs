@@ -1,8 +1,8 @@
 //! vortex-core/src/torrent/tracker.rs
 //! Real BitTorrent Tracker Announce Client supporting HTTP/HTTPS (BEP-0003) and UDP (BEP-0015).
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
-use std::time::Duration;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::bencode::Value;
 
@@ -24,6 +24,7 @@ pub struct TrackerResponse {
     pub seeders: u32,
     pub leechers: u32,
     pub peers: Vec<TrackerPeer>,
+    pub peer_addrs: Vec<SocketAddr>,
 }
 
 /// Announces to an HTTP, HTTPS, or UDP BitTorrent tracker.
@@ -97,13 +98,16 @@ pub fn parse_http_tracker_body(body: &[u8]) -> Result<TrackerResponse, String> {
     let leechers = val.dict_get_int("incomplete").unwrap_or(0).max(0) as u32;
 
     let mut peers = Vec::new();
+    let mut peer_addrs = Vec::new();
     if let Some(peers_val) = val.dict_get("peers") {
         if let Some(compact) = peers_val.as_bytes() {
             for chunk in compact.chunks_exact(6) {
                 let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
                 let port = u16::from_be_bytes([chunk[4], chunk[5]]);
                 if port > 0 {
-                    peers.push(TrackerPeer { ip, port });
+                    let tp = TrackerPeer { ip, port };
+                    peer_addrs.push(tp.socket_addr());
+                    peers.push(tp);
                 }
             }
         } else if let Some(list) = peers_val.as_list() {
@@ -111,9 +115,24 @@ pub fn parse_http_tracker_body(body: &[u8]) -> Result<TrackerResponse, String> {
                 if let (Some(ip_str), Some(port)) = (item.dict_get_str("ip"), item.dict_get_int("port")) {
                     if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
                         if port > 0 && port <= 65535 {
-                            peers.push(TrackerPeer { ip, port: port as u16 });
+                            let tp = TrackerPeer { ip, port: port as u16 };
+                            peer_addrs.push(tp.socket_addr());
+                            peers.push(tp);
                         }
                     }
+                }
+            }
+        }
+    }
+    if let Some(peers6_val) = val.dict_get("peers6") {
+        if let Some(compact6) = peers6_val.as_bytes() {
+            for chunk in compact6.chunks_exact(18) {
+                let mut segs = [0u8; 16];
+                segs.copy_from_slice(&chunk[0..16]);
+                let ip = Ipv6Addr::from(segs);
+                let port = u16::from_be_bytes([chunk[16], chunk[17]]);
+                if port > 0 && !ip.is_unspecified() {
+                    peer_addrs.push(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)));
                 }
             }
         }
@@ -124,6 +143,7 @@ pub fn parse_http_tracker_body(body: &[u8]) -> Result<TrackerResponse, String> {
         seeders,
         leechers,
         peers,
+        peer_addrs,
     })
 }
 
@@ -155,8 +175,12 @@ fn announce_udp(
     sock.set_write_timeout(Some(Duration::from_secs(4))).ok();
     sock.connect(addr).map_err(|e| format!("UDP connect failed: {}", e))?;
 
-    // 1. BEP-0015 Connect Request
-    let tx_id: u32 = 0x564F_5254;
+    // 1. BEP-0015 Connect Request (dynamic transaction ID)
+    let tx_base = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0x564F_5254);
+    let tx_id: u32 = tx_base ^ (std::process::id() << 16);
     let mut connect_req = [0u8; 16];
     connect_req[0..8].copy_from_slice(&0x0417_2710_1980u64.to_be_bytes());
     connect_req[8..12].copy_from_slice(&0u32.to_be_bytes()); // action = 0 (connect)
@@ -182,7 +206,7 @@ fn announce_udp(
         Some("stopped") => 3,
         _ => 0,
     };
-    let ann_tx: u32 = 0x564F_5255;
+    let ann_tx: u32 = tx_id.wrapping_add(1);
     let mut ann_req = [0u8; 98];
     ann_req[0..8].copy_from_slice(connection_id);
     ann_req[8..12].copy_from_slice(&1u32.to_be_bytes()); // action = 1 (announce)
@@ -216,11 +240,14 @@ fn announce_udp(
     let seeders = u32::from_be_bytes([ann_resp[16], ann_resp[17], ann_resp[18], ann_resp[19]]);
 
     let mut peers = Vec::new();
+    let mut peer_addrs = Vec::new();
     for chunk in ann_resp[20..n].chunks_exact(6) {
         let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
         let p = u16::from_be_bytes([chunk[4], chunk[5]]);
         if p > 0 {
-            peers.push(TrackerPeer { ip, port: p });
+            let tp = TrackerPeer { ip, port: p };
+            peer_addrs.push(tp.socket_addr());
+            peers.push(tp);
         }
     }
 
@@ -229,6 +256,7 @@ fn announce_udp(
         seeders,
         leechers,
         peers,
+        peer_addrs,
     })
 }
 

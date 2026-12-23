@@ -233,19 +233,57 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
-async function bridgeFetch(path, options = {}) {
-  const resp = await fetch(`${BRIDGE_BASE}${path}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {})
+const NATIVE_HOST = "com.vortex.studio";
+let nativeWakePromise = null;
+
+async function ensureDesktopRunningViaNativeHost() {
+  if (!chrome.runtime || !chrome.runtime.sendNativeMessage) return false;
+  if (nativeWakePromise) return nativeWakePromise;
+  nativeWakePromise = new Promise((resolve) => {
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST, { cmd: "ensure_running" }, (resp) => {
+        nativeWakePromise = null;
+        if (chrome.runtime.lastError || !resp || !resp.ok) {
+          resolve(false);
+        } else {
+          resolve(Boolean(resp.bridge_online));
+        }
+      });
+    } catch {
+      nativeWakePromise = null;
+      resolve(false);
     }
   });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    throw new Error(data.error || `Bridge HTTP ${resp.status}`);
+  return nativeWakePromise;
+}
+
+async function bridgeFetch(path, options = {}, allowWake = true) {
+  const doFetch = async () => {
+    const resp = await fetch(`${BRIDGE_BASE}${path}`, {
+      ...options,
+      headers: {
+        "Content-Type": "application/json",
+        ...(options.headers || {})
+      }
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `Bridge HTTP ${resp.status}`);
+    }
+    return data;
+  };
+
+  try {
+    return await doFetch();
+  } catch (err) {
+    if (allowWake && path !== "/api/sniff") {
+      const woke = await ensureDesktopRunningViaNativeHost();
+      if (woke) {
+        return await doFetch();
+      }
+    }
+    throw err;
   }
-  return data;
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,9 +16,10 @@ use crate::engine::TaskStatus;
 use crate::metainfo::TorrentMeta;
 use crate::piece_picker::{Bitfield, PiecePicker, PieceState, PickerStrategy, STANDARD_BLOCK_SIZE};
 use crate::sha1::Sha1;
+use crate::torrent::dht;
 use crate::torrent::peer_wire::{
     build_extended_handshake, build_metadata_request, decode_peer_client, parse_extended_handshake,
-    parse_metadata_data, Handshake, PeerMessage, METADATA_PIECE_SIZE,
+    parse_metadata_data, parse_pex_message, Handshake, PeerMessage, METADATA_PIECE_SIZE,
 };
 use crate::torrent::storage::TorrentStorage;
 use crate::torrent::tracker;
@@ -78,6 +79,9 @@ struct SharedSwarm {
     metadata_asm: Mutex<MetadataAssembly>,
     peers: Mutex<HashMap<String, PeerInfo>>,
     known_addrs: Mutex<HashSet<SocketAddr>>,
+    active_workers: Mutex<HashSet<SocketAddr>>,
+    retry_cooldown: Mutex<HashMap<SocketAddr, Instant>>,
+    listen_port: AtomicU64,
     downloaded_bytes: AtomicU64,
     uploaded_bytes: AtomicU64,
     seeders: AtomicU64,
@@ -149,6 +153,9 @@ impl SwarmHandle {
             }),
             peers: Mutex::new(HashMap::new()),
             known_addrs: Mutex::new(HashSet::new()),
+            active_workers: Mutex::new(HashSet::new()),
+            retry_cooldown: Mutex::new(HashMap::new()),
+            listen_port: AtomicU64::new(6881),
             downloaded_bytes: AtomicU64::new(initial_dl),
             uploaded_bytes: AtomicU64::new(0),
             seeders: AtomicU64::new(0),
@@ -279,7 +286,83 @@ impl SwarmHandle {
 
 pub struct SwarmController;
 
+fn spawn_incoming_listener(shared: Arc<SharedSwarm>) {
+    let listener = TcpListener::bind("0.0.0.0:6881")
+        .or_else(|_| TcpListener::bind("0.0.0.0:0"));
+    let Ok(listener) = listener else {
+        return;
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(6881);
+    shared.listen_port.store(port as u64, Ordering::Relaxed);
+    let _ = listener.set_nonblocking(true);
+
+    thread::Builder::new()
+        .name("vortex-bt-listen".into())
+        .spawn(move || {
+            while !shared.stopped.load(Ordering::Relaxed) {
+                if shared.paused.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                match listener.accept() {
+                    Ok((stream, addr)) => {
+                        let currently = shared.peers.lock().map(|p| p.len()).unwrap_or(0);
+                        if currently >= MAX_PEERS * 2 {
+                            continue;
+                        }
+                        let peer_shared = Arc::clone(&shared);
+                        thread::Builder::new()
+                            .name("vortex-peer-in".into())
+                            .spawn(move || run_incoming_peer_session(peer_shared, stream, addr))
+                            .ok();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok();
+}
+
+fn spawn_dht_discovery(shared: Arc<SharedSwarm>) {
+    thread::Builder::new()
+        .name("vortex-dht".into())
+        .spawn(move || {
+            let mut last_dht = Instant::now() - Duration::from_secs(600);
+            while !shared.stopped.load(Ordering::Relaxed) {
+                if shared.paused.load(Ordering::Relaxed) || shared.completed.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(400));
+                    continue;
+                }
+                let need_peers = shared.peers.lock().map(|p| p.len()).unwrap_or(0) < MAX_PEERS
+                    && shared.known_addrs.lock().map(|k| k.len()).unwrap_or(0) < 40;
+                if need_peers && last_dht.elapsed() >= Duration::from_secs(20) {
+                    last_dht = Instant::now();
+                    let found = dht::discover_peers(shared.info_hash, &shared.stopped, 3);
+                    if !found.is_empty() {
+                        if let Ok(mut known) = shared.known_addrs.lock() {
+                            for addr in &found {
+                                known.insert(*addr);
+                            }
+                        }
+                        let total = shared.known_addrs.lock().map(|k| k.len()).unwrap_or(0);
+                        if let Ok(mut msg) = shared.status_msg.lock() {
+                            *msg = Some(format!("DHT + Swarm: {} peers discovered", total));
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        })
+        .ok();
+}
+
 fn run_swarm_coordinator(shared: Arc<SharedSwarm>) {
+    spawn_incoming_listener(Arc::clone(&shared));
+    spawn_dht_discovery(Arc::clone(&shared));
+
     let tracker_urls = {
         let meta = shared.meta.lock().unwrap();
         let mut urls = Vec::new();
@@ -294,7 +377,6 @@ fn run_swarm_coordinator(shared: Arc<SharedSwarm>) {
         urls
     };
 
-    let mut active_workers: HashSet<SocketAddr> = HashSet::new();
     let mut last_announce = Instant::now() - Duration::from_secs(600);
 
     while !shared.stopped.load(Ordering::Relaxed) {
@@ -316,6 +398,7 @@ fn run_swarm_coordinator(shared: Arc<SharedSwarm>) {
             } else {
                 None
             };
+            let listen_port = shared.listen_port.load(Ordering::Relaxed) as u16;
 
             let mut total_seeders = 0u32;
             let mut total_leechers = 0u32;
@@ -329,7 +412,7 @@ fn run_swarm_coordinator(shared: Arc<SharedSwarm>) {
                     tr_url,
                     &shared.info_hash,
                     &shared.peer_id,
-                    6881,
+                    listen_port,
                     ul,
                     dl,
                     left,
@@ -340,6 +423,9 @@ fn run_swarm_coordinator(shared: Arc<SharedSwarm>) {
                         total_seeders = total_seeders.max(resp.seeders);
                         total_leechers = total_leechers.max(resp.leechers);
                         if let Ok(mut known) = shared.known_addrs.lock() {
+                            for addr in resp.peer_addrs {
+                                known.insert(addr);
+                            }
                             for p in resp.peers {
                                 known.insert(p.socket_addr());
                             }
@@ -373,13 +459,30 @@ fn run_swarm_coordinator(shared: Arc<SharedSwarm>) {
             let currently_connected = shared.peers.lock().map(|p| p.len()).unwrap_or(0);
             if currently_connected < MAX_PEERS {
                 for addr in candidates {
-                    if active_workers.contains(&addr) {
-                        continue;
-                    }
-                    if active_workers.len() >= MAX_PEERS * 2 {
+                    let active_len = shared.active_workers.lock().map(|a| a.len()).unwrap_or(0);
+                    if active_len >= MAX_PEERS * 2 {
                         break;
                     }
-                    active_workers.insert(addr);
+                    let already_active = shared
+                        .active_workers
+                        .lock()
+                        .map(|a| a.contains(&addr))
+                        .unwrap_or(true);
+                    if already_active {
+                        continue;
+                    }
+                    let in_cooldown = shared
+                        .retry_cooldown
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.get(&addr).copied())
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+                    if in_cooldown {
+                        continue;
+                    }
+                    if let Ok(mut active) = shared.active_workers.lock() {
+                        active.insert(addr);
+                    }
                     let peer_shared = Arc::clone(&shared);
                     thread::Builder::new()
                         .name("vortex-peer".into())
@@ -394,11 +497,32 @@ fn run_swarm_coordinator(shared: Arc<SharedSwarm>) {
 }
 
 fn run_peer_session(shared: Arc<SharedSwarm>, addr: SocketAddr) {
-    let addr_str = addr.to_string();
+    struct WorkerGuard(Arc<SharedSwarm>, SocketAddr);
+    impl Drop for WorkerGuard {
+        fn drop(&mut self) {
+            if let Ok(mut a) = self.0.active_workers.lock() {
+                a.remove(&self.1);
+            }
+            if let Ok(mut cd) = self.0.retry_cooldown.lock() {
+                cd.insert(self.1, Instant::now());
+            }
+        }
+    }
+    let _guard = WorkerGuard(Arc::clone(&shared), addr);
+
     let stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
         Ok(s) => s,
         Err(_) => return,
     };
+    run_peer_stream(shared, stream, addr, false);
+}
+
+fn run_incoming_peer_session(shared: Arc<SharedSwarm>, stream: TcpStream, addr: SocketAddr) {
+    run_peer_stream(shared, stream, addr, true);
+}
+
+fn run_peer_stream(shared: Arc<SharedSwarm>, stream: TcpStream, addr: SocketAddr, is_incoming: bool) {
+    let addr_str = addr.to_string();
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
@@ -409,12 +533,22 @@ fn run_peer_session(shared: Arc<SharedSwarm>, addr: SocketAddr) {
     let mut writer = stream;
 
     let hs = Handshake::new(shared.info_hash, shared.peer_id);
-    if writer.write_all(&hs.encode()).is_err() {
-        return;
-    }
-    let peer_hs = match Handshake::read_from(&mut reader) {
-        Ok(h) if h.info_hash == shared.info_hash => h,
-        _ => return,
+    let peer_hs = if is_incoming {
+        let Ok(h) = Handshake::read_from(&mut reader) else {
+            return;
+        };
+        if h.info_hash != shared.info_hash || writer.write_all(&hs.encode()).is_err() {
+            return;
+        }
+        h
+    } else {
+        if writer.write_all(&hs.encode()).is_err() {
+            return;
+        }
+        match Handshake::read_from(&mut reader) {
+            Ok(h) if h.info_hash == shared.info_hash => h,
+            _ => return,
+        }
     };
 
     if peer_hs.supports_extensions() {
@@ -540,6 +674,16 @@ fn run_peer_session(shared: Arc<SharedSwarm>, addr: SocketAddr) {
                 if let Some((piece_idx, raw)) = parse_metadata_data(&payload) {
                     try_apply_metadata_piece(&shared, piece_idx, raw);
                     num_pieces = shared.picker.lock().map(|p| p.num_pieces).unwrap_or(num_pieces);
+                }
+            }
+            Ok(PeerMessage::Extended { ext_id: 2, payload }) => {
+                let pex_peers = parse_pex_message(&payload);
+                if !pex_peers.is_empty() {
+                    if let Ok(mut known) = shared.known_addrs.lock() {
+                        for p in pex_peers {
+                            known.insert(p);
+                        }
+                    }
                 }
             }
             Ok(PeerMessage::Piece { index, begin, block }) => {

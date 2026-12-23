@@ -3,6 +3,7 @@
 //! Piece Picker, Disk Storage, HTTP/UDP Trackers, Peer Wire, and Swarm Coordinator.
 
 pub mod bencode;
+pub mod dht;
 pub mod magnet;
 pub mod metainfo;
 pub mod peer_wire;

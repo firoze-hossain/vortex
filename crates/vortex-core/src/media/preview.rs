@@ -893,17 +893,10 @@ fn try_yt_dlp_preview(url: &str, domain: &str) -> Option<MediaPreview> {
     }
     ytdlp_args.push(url.to_string());
 
-    for bin in [
-        "yt-dlp",
-        "/opt/homebrew/bin/yt-dlp",
-        "/usr/local/bin/yt-dlp",
-    ] {
-        cmds.push((bin.to_string(), ytdlp_args.clone()));
+    if let Some(found) = crate::media::tools::find_yt_dlp() {
+        cmds.push((found.to_string_lossy().to_string(), ytdlp_args.clone()));
     }
     if let Ok(home) = std::env::var("HOME") {
-        cmds.push((format!("{}/.local/bin/yt-dlp", home), ytdlp_args.clone()));
-        cmds.push((format!("{}/.local/share/uv/tools/yt-dlp/bin/yt-dlp", home), ytdlp_args.clone()));
-        cmds.push((format!("{}/.cargo/bin/yt-dlp", home), ytdlp_args.clone()));
         let mut uv_args = vec!["tool".to_string(), "run".to_string(), "yt-dlp".to_string()];
         uv_args.extend(ytdlp_args.clone());
         cmds.push((format!("{}/.local/bin/uv", home), uv_args.clone()));
