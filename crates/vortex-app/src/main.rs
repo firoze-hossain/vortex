@@ -79,9 +79,54 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--check-update") {
+        let repo = vortex_core::updater::configured_repo();
+        let cur = env!("CARGO_PKG_VERSION");
+        match vortex_core::updater::check_for_update(&repo, cur) {
+            Ok(Some(info)) => {
+                println!(
+                    "[+] Update available: v{} -> v{} ({})",
+                    info.current_version, info.latest_version, info.asset.name
+                );
+                println!("    URL: {}", info.asset.browser_download_url);
+            }
+            Ok(None) => println!("[+] Vortex Studio v{} is up to date.", cur),
+            Err(e) => eprintln!("[-] Update check failed: {}", e),
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--update") {
+        let repo = vortex_core::updater::configured_repo();
+        let cur = env!("CARGO_PKG_VERSION");
+        match vortex_core::updater::check_for_update(&repo, cur) {
+            Ok(Some(info)) => {
+                println!(
+                    "[*] Downloading v{} ({})...",
+                    info.latest_version, info.asset.name
+                );
+                match vortex_core::updater::download_and_apply_update(&info) {
+                    Ok(vortex_core::updater::UpdateOutcome::ReplacedInPlace { new_version, path }) => {
+                        println!("[+] Updated in-place to v{} at {}", new_version, path.display());
+                    }
+                    Ok(vortex_core::updater::UpdateOutcome::LaunchedInstaller { new_version, installer_path }) => {
+                        println!("[+] Launched silent installer for v{}: {}", new_version, installer_path.display());
+                    }
+                    Ok(vortex_core::updater::UpdateOutcome::StagedForUser { new_version, path }) => {
+                        println!("[+] Downloaded v{} to {}", new_version, path.display());
+                    }
+                    Err(e) => eprintln!("[-] Update failed: {}", e),
+                }
+            }
+            Ok(None) => println!("[+] Vortex Studio v{} is already up to date.", cur),
+            Err(e) => eprintln!("[-] Update check failed: {}", e),
+        }
+        return;
+    }
+
     if args.iter().any(|a| a == "--about" || a == "-v" || a == "--version") {
         println!("================================================================================");
-        println!("  VORTEX STUDIO v2.0.0: BitTorrent Swarm & Intelligent Stream Accelerator");
+        println!("  VORTEX STUDIO v{}: BitTorrent Swarm & Intelligent Stream Accelerator", env!("CARGO_PKG_VERSION"));
         println!("================================================================================");
         println!("  * BitTorrent Engine: HTTP/UDP Trackers, Peer Wire Protocol, SHA-1, Multi-File");
         println!("  * IDM Stream Acceleration: Multi-threaded HTTP Range (1-16 threads) & HLS .m3u8");
@@ -283,6 +328,20 @@ fn main() {
             .name("vortex-tool-setup".into())
             .spawn(|| {
                 let _ = vortex_core::media::tools::ensure_yt_dlp();
+            })
+            .ok();
+    }
+
+    // Background check: silently self-update from GitHub Releases if enabled
+    if !is_demo && engine.config.auto_update {
+        thread::Builder::new()
+            .name("vortex-auto-update".into())
+            .spawn(|| {
+                let repo = vortex_core::updater::configured_repo();
+                let cur = env!("CARGO_PKG_VERSION");
+                if let Ok(Some(info)) = vortex_core::updater::check_for_update(&repo, cur) {
+                    let _ = vortex_core::updater::download_and_apply_update(&info);
+                }
             })
             .ok();
     }

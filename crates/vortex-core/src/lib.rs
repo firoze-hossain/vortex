@@ -6,6 +6,7 @@ pub mod media;
 pub mod network;
 pub mod persistence;
 pub mod torrent;
+pub mod updater;
 
 pub use media::hls;
 pub use media::preview;

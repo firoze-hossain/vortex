@@ -20,6 +20,8 @@ pub struct VortexConfig {
     pub sequential_torrents_default: bool,
     #[serde(default = "default_true")]
     pub clipboard_monitor: bool,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
 }
 
 impl Default for VortexConfig {
@@ -32,6 +34,7 @@ impl Default for VortexConfig {
             bridge_port: 47391,
             sequential_torrents_default: false,
             clipboard_monitor: true,
+            auto_update: true,
         }
     }
 }

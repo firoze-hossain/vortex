@@ -3,15 +3,18 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION="${VORTEX_VERSION:-2.0.0}"
+ARCH="${MACOS_ARCH:-$(uname -m)}"
 APP_NAME="Vortex Studio.app"
 STAGE="${ROOT_DIR}/target/macos-stage"
 APP_DIR="${STAGE}/${APP_NAME}"
 
 cd "${ROOT_DIR}"
-cargo build --release -p vortex-app
+if [ ! -f "${ROOT_DIR}/target/release/vortex" ]; then
+  cargo build --release -p vortex-app
+fi
 
 rm -rf "${STAGE}"
-mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" "${ROOT_DIR}/target/dist"
 
 cp "${ROOT_DIR}/target/release/vortex" "${APP_DIR}/Contents/MacOS/vortex"
 chmod +x "${APP_DIR}/Contents/MacOS/vortex"
@@ -31,6 +34,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>Vortex Studio</string>
   <key>CFBundleIdentifier</key><string>com.vortex.studio</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleExecutable</key><string>vortex</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleURLTypes</key>
@@ -52,7 +56,13 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-OUT_DMG="${ROOT_DIR}/target/VortexStudio-${VERSION}.dmg"
+# Ad-hoc sign so Gatekeeper allows after user's initial approval
+codesign --force --deep --sign - "${APP_DIR}" >/dev/null 2>&1 || true
+
+# Self-updater tarball
+tar -C "${APP_DIR}/Contents/MacOS" -czf "${ROOT_DIR}/target/dist/vortex-macos-${ARCH}.tar.gz" vortex
+
+OUT_DMG="${ROOT_DIR}/target/dist/VortexStudio-${VERSION}-macos-${ARCH}.dmg"
 rm -f "${OUT_DMG}"
 hdiutil create -volname "Vortex Studio" -srcfolder "${STAGE}" -ov -format UDZO "${OUT_DMG}"
-echo "[+] Built ${OUT_DMG}"
+echo "[+] Built ${OUT_DMG} and vortex-macos-${ARCH}.tar.gz"

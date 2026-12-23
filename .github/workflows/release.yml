@@ -1,0 +1,148 @@
+name: Release Vortex Studio
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - id: ver
+        run: |
+          RAW="${{ github.event.inputs.version || github.ref_name }}"
+          CLEAN="${RAW#v}"
+          echo "version=${CLEAN}" >> "$GITHUB_OUTPUT"
+          echo "tag=${RAW}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: resolve-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Set dynamic Cargo & extension versions
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.resolve-version.outputs.version }}"
+          (Get-Content crates/vortex-app/Cargo.toml) -replace '^version = ".*"', "version = `"$ver`"" | Set-Content crates/vortex-app/Cargo.toml
+          (Get-Content crates/vortex-core/Cargo.toml) -replace '^version = ".*"', "version = `"$ver`"" | Set-Content crates/vortex-core/Cargo.toml
+      - name: Build release binary
+        run: cargo build --release -p vortex-app
+      - name: Package standalone exe, Inno Setup exe, and WiX MSI
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.resolve-version.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path target/dist | Out-Null
+          Copy-Item target/release/vortex.exe "target/dist/vortex-windows-x86_64.exe"
+
+          # Inno Setup (.exe installer)
+          iscc "/DMyAppVersion=$ver" "/DChromeExtId=${{ vars.VORTEX_CHROME_EXT_ID }}" packaging/windows/vortex-installer.iss
+
+          # WiX Toolset (.msi installer)
+          dotnet tool install --global wix --version 5.* 2>$null
+          wix build packaging/windows/vortex.wxs -d AppVersion="$ver" -d SourceExe="target/release/vortex.exe" -o "target/dist/VortexStudio-$ver-windows-x86_64.msi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: target/dist/*
+
+  build-macos:
+    needs: resolve-version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Set dynamic Cargo version
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          sed -i '' "s/^version = \".*\"/version = \"${VER}\"/" crates/vortex-app/Cargo.toml crates/vortex-core/Cargo.toml
+      - name: Build release binary & DMG
+        env:
+          VORTEX_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          cargo build --release -p vortex-app
+          chmod +x packaging/macos/build-dmg.sh
+          ./packaging/macos/build-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: target/dist/*
+
+  build-linux:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev rpm libx11-dev libxkbcommon-dev libwayland-dev pkg-config
+      - name: Set dynamic Cargo version
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          sed -i "s/^version = \".*\"/version = \"${VER}\"/" crates/vortex-app/Cargo.toml crates/vortex-core/Cargo.toml
+      - name: Build release binary, .deb, .rpm, and tarball
+        env:
+          VORTEX_VERSION: ${{ needs.resolve-version.outputs.version }}
+          VORTEX_CHROME_EXT_ID: ${{ vars.VORTEX_CHROME_EXT_ID }}
+        run: |
+          cargo build --release -p vortex-app
+          mkdir -p target/dist
+          tar -C target/release -czf "target/dist/vortex-linux-x86_64.tar.gz" vortex
+          chmod +x packaging/linux/build-deb.sh packaging/linux/build-rpm.sh
+          ./packaging/linux/build-deb.sh
+          cp target/*.deb target/dist/
+          ./packaging/linux/build-rpm.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: target/dist/*
+
+  build-extensions:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package Chrome/Brave/Edge & Firefox extensions
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          mkdir -p target/dist
+          sed -i "s/\"version\": \".*\"/\"version\": \"${VER}\"/" browser-extension/manifest.json browser-extension-firefox/manifest.json
+          (cd browser-extension && zip -r "../target/dist/vortex-extension-chromium-${VER}.zip" manifest.json background.js content.js content.css popup.html popup.js icons/)
+          (cd browser-extension-firefox && zip -r "../target/dist/vortex-extension-firefox-${VER}.zip" manifest.json background.js content.js content.css popup.html popup.js icons/)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extensions-dist
+          path: target/dist/*.zip
+
+  publish-release:
+    needs: [resolve-version, build-windows, build-macos, build-linux, build-extensions]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-version.outputs.tag }}
+          name: Vortex Studio v${{ needs.resolve-version.outputs.version }}
+          generate_release_notes: true
+          files: artifacts/*
