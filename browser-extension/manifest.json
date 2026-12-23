@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Vortex Studio — IDM Video & Torrent Downloader",
+  "name": "Vortex Studio — Video & Torrent Downloader",
   "version": "2.0.0",
-  "description": "IDM-style floating video download bar for Chrome, Brave, and Edge. Captures YouTube, HTML5, and HLS streams and sends them to Vortex Studio (127.0.0.1:47391).",
+  "description": "IDM-style floating video download bar for Chrome, Brave, and Edge. Captures HTML5, HLS, and YouTube streams for Vortex Studio.",
   "permissions": [
     "webRequest",
     "activeTab",

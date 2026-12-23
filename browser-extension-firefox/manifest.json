@@ -1,12 +1,17 @@
 {
   "manifest_version": 3,
-  "name": "Vortex Studio — IDM Video & Torrent Downloader",
+  "name": "Vortex Studio — Video & Torrent Downloader",
   "version": "2.0.0",
-  "description": "IDM-style floating video download bar for Firefox. Captures YouTube, HTML5, and HLS streams and sends them to Vortex Studio (127.0.0.1:47391).",
+  "description": "IDM-style floating video download bar for Firefox. Captures HTML5, HLS, and YouTube streams for Vortex Studio.",
   "browser_specific_settings": {
     "gecko": {
       "id": "vortex-idm@novaos.org",
-      "strict_min_version": "109.0"
+      "strict_min_version": "109.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
     }
   },
   "permissions": [
