@@ -199,8 +199,10 @@ jobs:
         with:
           targets: aarch64-apple-ios
       - name: Build vortex-ffi staticlib for iOS (arm64)
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
         run: |
-          cargo build --release --target aarch64-apple-ios -p vortex-ffi
+          cargo rustc --release --target aarch64-apple-ios -p vortex-ffi --crate-type staticlib
           mkdir -p ios/Vendor
           cp target/aarch64-apple-ios/release/libvortex_ffi.a ios/Vendor/
           cp crates/vortex-ffi/vortex_ffi.h ios/Vendor/
