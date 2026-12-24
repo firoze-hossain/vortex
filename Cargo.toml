@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/vortex-core",
+    "crates/vortex-ffi",
     "crates/vortex-ui",
     "crates/vortex-app",
 ]

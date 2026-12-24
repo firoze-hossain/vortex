@@ -1,0 +1,33 @@
+name: VortexStudio
+options:
+  bundleIdPrefix: com.vortex
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_OBJC_BRIDGING_HEADER: VortexStudio/VortexStudio-Bridging-Header.h
+    LIBRARY_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(PROJECT_DIR)/Vendor"
+    HEADER_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(PROJECT_DIR)/Vendor"
+    OTHER_LDFLAGS:
+      - "$(inherited)"
+      - "-lvortex_ffi"
+      - "-lresolv"
+targets:
+  VortexStudio:
+    type: application
+    platform: iOS
+    sources:
+      - path: VortexStudio
+    info:
+      path: VortexStudio/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.vortex.studio
+        INFOPLIST_FILE: VortexStudio/Info.plist
+        ENABLE_BITCODE: "NO"

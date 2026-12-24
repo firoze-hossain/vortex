@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -77,7 +78,19 @@ pub struct SavedState {
     pub torrents: Vec<SavedTorrentRecord>,
 }
 
+static CUSTOM_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static CUSTOM_DOWNLOAD_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets custom sandbox directories for mobile platforms (Android/iOS) before initializing VortexEngine.
+pub fn set_custom_dirs(data_dir: PathBuf, download_dir: PathBuf) {
+    let _ = CUSTOM_DATA_DIR.set(data_dir);
+    let _ = CUSTOM_DOWNLOAD_DIR.set(download_dir);
+}
+
 pub fn vortex_data_dir() -> PathBuf {
+    if let Some(d) = CUSTOM_DATA_DIR.get() {
+        return d.clone();
+    }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -86,6 +99,9 @@ pub fn vortex_data_dir() -> PathBuf {
 }
 
 pub fn default_download_dir() -> PathBuf {
+    if let Some(d) = CUSTOM_DOWNLOAD_DIR.get() {
+        return d.clone();
+    }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)

@@ -131,8 +131,91 @@ jobs:
           name: extensions-dist
           path: target/dist/*.zip
 
+  build-android:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Install Android NDK & cargo-ndk
+        run: |
+          sdkmanager "ndk;26.3.11579264"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+      - name: Compile vortex-ffi for Android ABIs
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o android/app/src/main/jniLibs \
+            build --release -p vortex-ffi
+      - name: Generate ephemeral signing keystore if none configured
+        run: |
+          keytool -genkey -v -keystore /tmp/vortex-release.jks -alias vortex \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass vortexstudio -keypass vortexstudio \
+            -dname "CN=Vortex Studio, O=Vortex, C=US"
+          echo "ANDROID_KEYSTORE_PATH=/tmp/vortex-release.jks" >> "$GITHUB_ENV"
+      - name: Build Android Release APK
+        env:
+          VORTEX_VERSION: ${{ needs.resolve-version.outputs.version }}
+          VORTEX_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y gradle
+          cd android
+          gradle assembleRelease --no-daemon
+          mkdir -p ../target/dist
+          cp app/build/outputs/apk/release/app-release.apk "../target/dist/VortexStudio-${VORTEX_VERSION}-android-universal.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-dist
+          path: target/dist/*.apk
+
+  build-ios:
+    needs: resolve-version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Build vortex-ffi staticlib for iOS (arm64)
+        run: |
+          cargo build --release --target aarch64-apple-ios -p vortex-ffi
+          mkdir -p ios/Vendor
+          cp target/aarch64-apple-ios/release/libvortex_ffi.a ios/Vendor/
+          cp crates/vortex-ffi/vortex_ffi.h ios/Vendor/
+      - name: Generate Xcode project & build unsigned iOS IPA
+        env:
+          VORTEX_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          brew install xcodegen
+          sed -i '' "s/MARKETING_VERSION: \".*\"/MARKETING_VERSION: \"${VORTEX_VERSION}\"/" ios/project.yml
+          cd ios
+          xcodegen generate
+          xcodebuild -project VortexStudio.xcodeproj -scheme VortexStudio \
+            -sdk iphoneos -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            build
+          mkdir -p Payload ../target/dist
+          cp -R build/Build/Products/Release-iphoneos/VortexStudio.app Payload/
+          zip -r "../target/dist/VortexStudio-${VORTEX_VERSION}-ios-unsigned.ipa" Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-dist
+          path: target/dist/*.ipa
+
   publish-release:
-    needs: [resolve-version, build-windows, build-macos, build-linux, build-extensions]
+    needs: [resolve-version, build-windows, build-macos, build-linux, build-extensions, build-android, build-ios]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
