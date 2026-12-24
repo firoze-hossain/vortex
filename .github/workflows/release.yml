@@ -140,14 +140,26 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - name: Install Android NDK & cargo-ndk
+      - name: Configure preinstalled Android SDK/NDK & cargo-ndk
         run: |
-          sdkmanager "ndk;26.3.11579264"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
+          yes | "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}" ]; then
+            NDK_DIR=$(ls -d "${SDK_DIR}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}" ]; then
+            "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
+            NDK_DIR="${SDK_DIR}/ndk/26.3.11579264"
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked
       - name: Compile vortex-ffi for Android ABIs
         run: |
@@ -169,7 +181,6 @@ jobs:
           VORTEX_VERSION: ${{ needs.resolve-version.outputs.version }}
           VORTEX_VERSION_CODE: ${{ github.run_number }}
         run: |
-          sudo apt-get update && sudo apt-get install -y gradle
           cd android
           gradle assembleRelease --no-daemon
           mkdir -p ../target/dist
