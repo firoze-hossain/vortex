@@ -42,10 +42,17 @@ pub struct ProbeResult {
 pub fn probe_url(url: &str, referer: Option<&str>) -> Result<ProbeResult, String> {
     let ua = user_agent_for_url(url);
     let send_ref = should_send_referer(url);
+    let is_browser_yt = url.contains("googlevideo.com")
+        && !url.contains("c=ANDROID")
+        && !url.contains("c=IOS");
     let mut req = minreq::head(url)
         .with_header("User-Agent", ua)
-        .with_timeout(12);
-    if send_ref {
+        .with_timeout(8);
+    if is_browser_yt {
+        req = req
+            .with_header("Origin", "https://www.youtube.com")
+            .with_header("Referer", "https://www.youtube.com/");
+    } else if send_ref {
         if let Some(r) = referer {
             if !r.is_empty() {
                 req = req.with_header("Referer", r);
@@ -84,8 +91,12 @@ pub fn probe_url(url: &str, referer: Option<&str>) -> Result<ProbeResult, String
     let mut get_req = minreq::get(url)
         .with_header("User-Agent", ua)
         .with_header("Range", "bytes=0-0")
-        .with_timeout(12);
-    if send_ref {
+        .with_timeout(8);
+    if is_browser_yt {
+        get_req = get_req
+            .with_header("Origin", "https://www.youtube.com")
+            .with_header("Referer", "https://www.youtube.com/");
+    } else if send_ref {
         if let Some(r) = referer {
             if !r.is_empty() {
                 get_req = get_req.with_header("Referer", r);
@@ -93,9 +104,27 @@ pub fn probe_url(url: &str, referer: Option<&str>) -> Result<ProbeResult, String
         }
     }
 
-    let resp = get_req
-        .send_lazy()
-        .map_err(|e| format!("HTTP probe failed: {}", e))?;
+    let resp = match get_req.send_lazy() {
+        Ok(r) if (200..400).contains(&r.status_code) => r,
+        _ => {
+            // Final fallback: plain GET without Range (some CDNs reject Range: 0-0 with 403/416)
+            let mut plain = minreq::get(url)
+                .with_header("User-Agent", ua)
+                .with_timeout(8);
+            if is_browser_yt {
+                plain = plain
+                    .with_header("Origin", "https://www.youtube.com")
+                    .with_header("Referer", "https://www.youtube.com/");
+            } else if send_ref {
+                if let Some(r) = referer {
+                    if !r.is_empty() {
+                        plain = plain.with_header("Referer", r);
+                    }
+                }
+            }
+            plain.send_lazy().map_err(|e| format!("HTTP probe failed: {}", e))?
+        }
+    };
 
     let status_code = resp.status_code;
     if status_code < 200 || status_code >= 400 {
@@ -203,13 +232,20 @@ pub fn open_range_stream(
     referer: Option<&str>,
 ) -> Result<minreq::ResponseLazy, String> {
     let ua = user_agent_for_url(url);
+    let is_browser_yt = url.contains("googlevideo.com")
+        && !url.contains("c=ANDROID")
+        && !url.contains("c=IOS");
     let mut req = minreq::get(url)
         .with_header("User-Agent", ua)
         .with_timeout(120);
     if let Some((start, end)) = range {
         req = req.with_header("Range", format!("bytes={}-{}", start, end));
     }
-    if should_send_referer(url) {
+    if is_browser_yt {
+        req = req
+            .with_header("Origin", "https://www.youtube.com")
+            .with_header("Referer", "https://www.youtube.com/");
+    } else if should_send_referer(url) {
         if let Some(r) = referer {
             if !r.is_empty() {
                 req = req.with_header("Referer", r);

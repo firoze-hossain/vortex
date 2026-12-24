@@ -492,6 +492,8 @@ fn download_single_chunk(shared: Arc<SharedStream>, chunk_id: usize, url: &str, 
     let mut win_start = Instant::now();
     let mut total_written_unknown = 0u64;
 
+    let mut active_use_range = use_range;
+
     loop {
         if shared.cancelled.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
             let mut seg = shared.segmented.lock().unwrap();
@@ -509,12 +511,12 @@ fn download_single_chunk(shared: Arc<SharedStream>, chunk_id: usize, url: &str, 
             return;
         }
 
-        let slice_end = if use_range {
+        let slice_end = if active_use_range {
             (req_start + MAX_RANGE_SLICE_BYTES - 1).min(end_byte)
         } else {
             end_byte
         };
-        let range_arg = if use_range {
+        let range_arg = if active_use_range {
             Some((req_start, slice_end))
         } else {
             None
@@ -523,6 +525,11 @@ fn download_single_chunk(shared: Arc<SharedStream>, chunk_id: usize, url: &str, 
         let mut resp = match open_range_stream(url, range_arg, shared.referer.as_deref()) {
             Ok(r) => r,
             Err(e) => {
+                // If a single-chunk download got 403/416 with Range, retry once without Range
+                if active_use_range && chunk_id == 0 && req_start == 0 && (e.contains("403") || e.contains("416")) {
+                    active_use_range = false;
+                    continue;
+                }
                 retries += 1;
                 if retries <= MAX_CHUNK_RETRIES && !e.contains("403") {
                     thread::sleep(Duration::from_millis((400 * retries as u64).min(3000)));
@@ -536,7 +543,7 @@ fn download_single_chunk(shared: Arc<SharedStream>, chunk_id: usize, url: &str, 
             }
         };
 
-        let mut file_offset = if use_range { req_start } else { total_written_unknown };
+        let mut file_offset = if active_use_range { req_start } else { total_written_unknown };
         if file.seek(SeekFrom::Start(file_offset)).is_err() {
             let mut seg = shared.segmented.lock().unwrap();
             seg.chunks[chunk_id].status = ChunkStatus::Failed;
@@ -565,7 +572,7 @@ fn download_single_chunk(shared: Arc<SharedStream>, chunk_id: usize, url: &str, 
                     slice_read_any = true;
                     retries = 0; // Reset consecutive retry count on healthy progress
                     let mut write_len = n;
-                    if use_range {
+                    if active_use_range {
                         let max_left = (slice_end + 1).saturating_sub(file_offset) as usize;
                         write_len = write_len.min(max_left);
                     }
@@ -595,7 +602,7 @@ fn download_single_chunk(shared: Arc<SharedStream>, chunk_id: usize, url: &str, 
 
                     {
                         let mut seg = shared.segmented.lock().unwrap();
-                        if !use_range && seg.total_size == 0 {
+                        if !active_use_range && seg.total_size == 0 {
                             seg.chunks[chunk_id].end_byte = total_written_unknown.saturating_sub(1);
                         }
                         let c = &mut seg.chunks[chunk_id];
@@ -625,11 +632,11 @@ fn download_single_chunk(shared: Arc<SharedStream>, chunk_id: usize, url: &str, 
 
         if let Some(err_msg) = slice_failed {
             retries += 1;
-            if use_range && retries <= MAX_CHUNK_RETRIES {
+            if active_use_range && retries <= MAX_CHUNK_RETRIES {
                 thread::sleep(Duration::from_millis((400 * retries as u64).min(3000)));
                 continue;
             }
-            if !use_range && !slice_read_any && retries <= 3 {
+            if !active_use_range && !slice_read_any && retries <= 3 {
                 thread::sleep(Duration::from_millis(500));
                 continue;
             }
@@ -641,7 +648,7 @@ fn download_single_chunk(shared: Arc<SharedStream>, chunk_id: usize, url: &str, 
         }
 
         // For non-range streams, EOF marks complete; for ranged streams, continue to next 4MB slice until end_byte
-        if !use_range {
+        if !active_use_range {
             let mut seg = shared.segmented.lock().unwrap();
             if seg.total_size == 0 {
                 seg.total_size = total_written_unknown;

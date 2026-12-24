@@ -24,8 +24,8 @@ use crate::torrent::peer_wire::{
 use crate::torrent::storage::TorrentStorage;
 use crate::torrent::tracker;
 
-const MAX_PEERS: usize = 16;
-const PIPELINE_DEPTH: usize = 5;
+const MAX_PEERS: usize = 48;
+const PIPELINE_DEPTH: usize = 32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerInfo {
@@ -112,29 +112,14 @@ impl SwarmHandle {
         initial_paused: bool,
     ) -> Result<Self, String> {
         let has_metadata = !meta.pieces.is_empty();
-        let (storage_opt, initial_dl, picker, all_done, initial_path) = if has_metadata {
-            let storage = TorrentStorage::new(&save_dir, &meta)
-                .map_err(|e| format!("Failed to initialize torrent storage: {}", e))?;
-            let total_size = meta.total_length();
-            let mut picker = PiecePicker::new(meta.piece_count(), meta.piece_length, total_size);
-            picker.strategy = strategy;
-
-            let existing = storage.verify_existing_pieces(&meta);
-            let mut dl = 0u64;
-            for idx in existing {
-                picker.bitfield.set_piece(idx, true);
-                picker.states[idx] = PieceState::Verified;
-                dl += meta.piece_size(idx) as u64;
-            }
-            let done = picker.bitfield.is_all_complete();
-            let path = storage.base_dir.clone();
-            (Some(storage), dl, picker, done, path)
+        let mut picker = if has_metadata {
+            PiecePicker::new(meta.piece_count(), meta.piece_length, meta.total_length())
         } else {
-            let mut picker = PiecePicker::new(0, meta.piece_length.max(512 * 1024), 0);
-            picker.strategy = strategy;
-            (None, 0, picker, false, save_dir.clone())
+            PiecePicker::new(0, meta.piece_length.max(512 * 1024), 0)
         };
-        let _ = initial_path;
+        picker.strategy = strategy;
+        let initial_dl = 0u64;
+        let all_done = false;
 
         let info_hash = meta.info_hash;
         let info_hash_prefix = meta.info_hash_hex[..8.min(meta.info_hash_hex.len())].to_string();
@@ -143,7 +128,7 @@ impl SwarmHandle {
             meta: Mutex::new(meta),
             info_hash,
             save_dir,
-            storage: Mutex::new(storage_opt),
+            storage: Mutex::new(None),
             picker: Mutex::new(picker),
             assemblies: Mutex::new(HashMap::new()),
             metadata_asm: Mutex::new(MetadataAssembly {
@@ -360,6 +345,39 @@ fn spawn_dht_discovery(shared: Arc<SharedSwarm>) {
 }
 
 fn run_swarm_coordinator(shared: Arc<SharedSwarm>) {
+    // Initialize storage & verify existing pieces on background thread (never block GUI)
+    let needs_init = shared.metadata_asm.lock().map(|m| m.resolved).unwrap_or(false)
+        && shared.storage.lock().map(|s| s.is_none()).unwrap_or(false);
+    if needs_init {
+        let meta_clone = shared.meta.lock().unwrap().clone();
+        match TorrentStorage::new(&shared.save_dir, &meta_clone) {
+            Ok(storage) => {
+                let existing = storage.verify_existing_pieces(&meta_clone);
+                let mut dl = 0u64;
+                if let Ok(mut picker) = shared.picker.lock() {
+                    for idx in existing {
+                        picker.bitfield.set_piece(idx, true);
+                        picker.states[idx] = PieceState::Verified;
+                        dl += meta_clone.piece_size(idx) as u64;
+                    }
+                    if picker.bitfield.is_all_complete() {
+                        shared.completed.store(true, Ordering::Relaxed);
+                        if let Ok(mut msg) = shared.status_msg.lock() {
+                            *msg = Some("Verified on disk (Seeding)".to_string());
+                        }
+                    }
+                }
+                shared.downloaded_bytes.store(dl, Ordering::Relaxed);
+                *shared.storage.lock().unwrap() = Some(storage);
+            }
+            Err(e) => {
+                if let Ok(mut msg) = shared.status_msg.lock() {
+                    *msg = Some(format!("Storage error: {}", e));
+                }
+            }
+        }
+    }
+
     spawn_incoming_listener(Arc::clone(&shared));
     spawn_dht_discovery(Arc::clone(&shared));
 
@@ -400,52 +418,46 @@ fn run_swarm_coordinator(shared: Arc<SharedSwarm>) {
             };
             let listen_port = shared.listen_port.load(Ordering::Relaxed) as u16;
 
-            let mut total_seeders = 0u32;
-            let mut total_leechers = 0u32;
-            let mut any_ok = false;
-
+            // Announce to all trackers in parallel so slow/dead trackers never block peer discovery
             for tr_url in &tracker_urls {
-                if shared.stopped.load(Ordering::Relaxed) {
-                    return;
-                }
-                match tracker::announce(
-                    tr_url,
-                    &shared.info_hash,
-                    &shared.peer_id,
-                    listen_port,
-                    ul,
-                    dl,
-                    left,
-                    ev,
-                ) {
-                    Ok(resp) => {
-                        any_ok = true;
-                        total_seeders = total_seeders.max(resp.seeders);
-                        total_leechers = total_leechers.max(resp.leechers);
-                        if let Ok(mut known) = shared.known_addrs.lock() {
-                            for addr in resp.peer_addrs {
-                                known.insert(addr);
+                let s = Arc::clone(&shared);
+                let url = tr_url.clone();
+                let ev_owned = ev.map(|x| x.to_string());
+                thread::Builder::new()
+                    .name("vortex-tracker".into())
+                    .spawn(move || {
+                        if s.stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Ok(resp) = tracker::announce(
+                            &url,
+                            &s.info_hash,
+                            &s.peer_id,
+                            listen_port,
+                            ul,
+                            dl,
+                            left,
+                            ev_owned.as_deref(),
+                        ) {
+                            let cur_s = s.seeders.load(Ordering::Relaxed) as u32;
+                            let cur_l = s.leechers.load(Ordering::Relaxed) as u32;
+                            s.seeders.store(cur_s.max(resp.seeders) as u64, Ordering::Relaxed);
+                            s.leechers.store(cur_l.max(resp.leechers) as u64, Ordering::Relaxed);
+                            if let Ok(mut known) = s.known_addrs.lock() {
+                                for addr in resp.peer_addrs {
+                                    known.insert(addr);
+                                }
+                                for p in resp.peers {
+                                    known.insert(p.socket_addr());
+                                }
                             }
-                            for p in resp.peers {
-                                known.insert(p.socket_addr());
+                            let peer_total = s.known_addrs.lock().map(|k| k.len()).unwrap_or(0);
+                            if let Ok(mut msg) = s.status_msg.lock() {
+                                *msg = Some(format!("Connected: {} peers discovered", peer_total));
                             }
                         }
-                    }
-                    Err(e) => {
-                        if let Ok(mut msg) = shared.status_msg.lock() {
-                            *msg = Some(format!("Tracker {}: {}", tr_url, e));
-                        }
-                    }
-                }
-            }
-
-            if any_ok {
-                shared.seeders.store(total_seeders as u64, Ordering::Relaxed);
-                shared.leechers.store(total_leechers as u64, Ordering::Relaxed);
-                let peer_total = shared.known_addrs.lock().map(|k| k.len()).unwrap_or(0);
-                if let Ok(mut msg) = shared.status_msg.lock() {
-                    *msg = Some(format!("Connected: {} peers discovered", peer_total));
-                }
+                    })
+                    .ok();
             }
         }
 
@@ -523,6 +535,7 @@ fn run_incoming_peer_session(shared: Arc<SharedSwarm>, stream: TcpStream, addr: 
 
 fn run_peer_stream(shared: Arc<SharedSwarm>, stream: TcpStream, addr: SocketAddr, is_incoming: bool) {
     let addr_str = addr.to_string();
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
@@ -742,6 +755,7 @@ fn run_peer_stream(shared: Arc<SharedSwarm>, stream: TcpStream, addr: SocketAddr
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                in_flight.clear();
                 let _ = PeerMessage::KeepAlive.write_to(&mut writer);
             }
             Err(_) => break,

@@ -160,7 +160,7 @@
     return cachedPreview;
   }
 
-  async function collectDownloadOptions() {
+  async function collectFastOptions() {
     const options = [];
     const seenUrls = new Set();
 
@@ -202,35 +202,41 @@
       }
     }
 
-    // 3. Server-side preview qualities from Vortex Desktop (127.0.0.1:47391/api/preview)
-    const preview = await ensurePreviewData();
-    if (preview && Array.isArray(preview.qualities)) {
-      for (const q of preview.qualities) {
-        if (!q.url || seenUrls.has(q.url)) continue;
-        seenUrls.add(q.url);
-        const gated = (q.label || "").includes("[PO-Token Gated]");
-        options.push({
-          label: q.label || "Video Stream",
-          quality: q.label || "Auto",
-          url: q.url,
-          size: q.estimated_size_bytes || 0,
-          resHeight: (q.resolution && q.resolution[1]) || 0,
-          isHls: Boolean(q.is_hls) || q.url.includes(".m3u8"),
-          isAudioOnly: Boolean(q.is_audio_only),
-          audioUrl: q.audio_url || null,
-          source: "vortex",
-          gated
-        });
-      }
-    }
+    sortOptions(options);
+    return { options, seenUrls };
+  }
 
+  function sortOptions(options) {
     // Sort: unlocked highest resolution first, then other unlocked, then [PO-Token Gated]
     options.sort((a, b) => {
       if (Number(a.gated) !== Number(b.gated)) return Number(a.gated) - Number(b.gated);
       if (Number(a.isAudioOnly) !== Number(b.isAudioOnly)) return Number(a.isAudioOnly) - Number(b.isAudioOnly);
       return (b.resHeight || 0) - (a.resHeight || 0);
     });
-    return options;
+  }
+
+  function mergePreviewOptions(options, seenUrls, preview) {
+    if (!preview || !Array.isArray(preview.qualities)) return options;
+    const merged = [...options];
+    for (const q of preview.qualities) {
+      if (!q.url || seenUrls.has(q.url)) continue;
+      seenUrls.add(q.url);
+      const gated = (q.label || "").includes("[PO-Token Gated]");
+      merged.push({
+        label: q.label || "Video Stream",
+        quality: q.label || "Auto",
+        url: q.url,
+        size: q.estimated_size_bytes || 0,
+        resHeight: (q.resolution && q.resolution[1]) || 0,
+        isHls: Boolean(q.is_hls) || q.url.includes(".m3u8"),
+        isAudioOnly: Boolean(q.is_audio_only),
+        audioUrl: q.audio_url || null,
+        source: "vortex",
+        gated
+      });
+    }
+    sortOptions(merged);
+    return merged;
   }
 
   async function triggerDownload(opt) {
@@ -322,10 +328,25 @@
       return;
     }
 
-    renderDropdown([], true);
-    const options = await collectDownloadOptions();
-    if (dropdownOpen) {
-      renderDropdown(options, false);
+    const { options: fastOptions, seenUrls } = await collectFastOptions();
+    if (!dropdownOpen) return;
+
+    if (cachedPreview) {
+      renderDropdown(mergePreviewOptions(fastOptions, seenUrls, cachedPreview), false);
+      return;
+    }
+
+    if (fastOptions.length > 0) {
+      renderDropdown(fastOptions, false);
+    } else {
+      renderDropdown([], true);
+    }
+
+    const preview = await ensurePreviewData();
+    if (dropdownOpen && preview) {
+      renderDropdown(mergePreviewOptions(fastOptions, seenUrls, preview), false);
+    } else if (dropdownOpen && fastOptions.length === 0) {
+      renderDropdown([], false);
     }
   }
 

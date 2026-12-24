@@ -3,8 +3,10 @@
 //! Probes direct files, parses HLS playlists, extracts real YouTube (Innertube + HLS + Formats),
 //! Vimeo/HTML5 video metadata, formats/sizes, and downloads real thumbnail images.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +45,11 @@ pub struct MediaPreview {
     pub note: Option<String>,
 }
 
+fn preview_cache() -> &'static Mutex<HashMap<String, (Instant, MediaPreview)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, MediaPreview)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Fetches a live metadata + thumbnail preview for ANY pasted URL (YouTube, Vimeo, HTML5 page,
 /// `.m3u8` HLS playlist, direct `.mp4`/`.zip`/`.iso`, or `magnet:` link).
 pub fn fetch_url_preview(raw_url: &str) -> Result<MediaPreview, String> {
@@ -50,6 +57,26 @@ pub fn fetch_url_preview(raw_url: &str) -> Result<MediaPreview, String> {
     if url.is_empty() {
         return Err("URL is empty".into());
     }
+
+    if let Ok(cache) = preview_cache().lock() {
+        if let Some((ts, cached)) = cache.get(url) {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
+    let res = fetch_url_preview_uncached(url)?;
+    if let Ok(mut cache) = preview_cache().lock() {
+        if cache.len() > 40 {
+            cache.clear();
+        }
+        cache.insert(url.to_string(), (Instant::now(), res.clone()));
+    }
+    Ok(res)
+}
+
+fn fetch_url_preview_uncached(url: &str) -> Result<MediaPreview, String> {
 
     if url.starts_with("magnet:?") {
         let mag = crate::magnet::Magnet::parse(url)?;
@@ -90,9 +117,27 @@ pub fn fetch_url_preview(raw_url: &str) -> Result<MediaPreview, String> {
 
     let domain = extract_domain(url);
 
-    // 1. Optional yt-dlp integration if installed on host
-    if is_youtube_url(url)
-        || url.contains("vimeo.com/")
+    // 1. Fast Pure-Rust YouTube Extractor FIRST (~0.3s); only fall back to yt-dlp if no unlocked HD
+    if is_youtube_url(url) {
+        if let Ok(yt_prev) = fetch_youtube_preview(url, &domain) {
+            let has_hd = yt_prev.qualities.iter().any(|q| {
+                !q.is_audio_only && q.resolution.1 >= 720 && !q.label.contains("[PO-Token Gated]")
+            });
+            if has_hd {
+                return Ok(yt_prev);
+            }
+            if let Some(ytdlp_prev) = try_yt_dlp_preview(url, &domain) {
+                return Ok(ytdlp_prev);
+            }
+            return Ok(yt_prev);
+        }
+        if let Some(ytdlp_prev) = try_yt_dlp_preview(url, &domain) {
+            return Ok(ytdlp_prev);
+        }
+    }
+
+    // 2. Optional yt-dlp integration for Vimeo / TikTok / Twitch / Dailymotion
+    if url.contains("vimeo.com/")
         || url.contains("tiktok.com/")
         || url.contains("twitch.tv/")
         || url.contains("dailymotion.com/")
@@ -100,11 +145,6 @@ pub fn fetch_url_preview(raw_url: &str) -> Result<MediaPreview, String> {
         if let Some(preview) = try_yt_dlp_preview(url, &domain) {
             return Ok(preview);
         }
-    }
-
-    // 2. YouTube Pure-Rust Innertube + oEmbed + HLS Multi-Quality Extractor
-    if is_youtube_url(url) {
-        return fetch_youtube_preview(url, &domain);
     }
 
     // 3. Probe URL headers to distinguish direct binary/video/m3u8 vs HTML webpage
@@ -271,123 +311,135 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
         .as_ref()
         .map(|id| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", id));
 
-    // 1. Fetch oEmbed for fast title/author/thumbnail
+    // 1 & 2. Run oEmbed + Innertube IOS & ANDROID_VR in parallel for sub-second YouTube preview
     let oembed_url = format!(
         "https://www.youtube.com/oembed?url={}&format=json",
         url_encode_simple(url)
     );
-    if let Ok(oembed_str) = get_text(&oembed_url, None) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&oembed_str) {
-            if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
-                title = t.to_string();
-            }
-            if let Some(a) = val.get("author_name").and_then(|v| v.as_str()) {
-                author = Some(a.to_string());
-            }
-            if let Some(th) = val.get("thumbnail_url").and_then(|v| v.as_str()) {
-                thumbnail_url = Some(th.to_string());
-            }
-        }
-    }
-
     let mut qualities = Vec::new();
     let mut last_err = None;
 
-    // 2. Query YouTube Innertube Player API across ANDROID -> IOS -> ANDROID_VR clients
-    //    ANDROID returns muxed formats (360p MP4 Video+Audio) + adaptive HD/SD + audio;
-    //    IOS can also return hlsManifestUrl (all muxed qualities) and unciphered adaptive streams.
-    if let Some(ref vid) = video_id {
-        let android_body = serde_json::json!({
-            "videoId": vid,
-            "contentCheckOk": true,
-            "racyCheckOk": true,
-            "context": {
-                "client": {
-                    "clientName": "ANDROID",
-                    "clientVersion": "20.10.38",
-                    "androidSdkVersion": 34,
-                    "hl": "en",
-                    "gl": "US"
+    std::thread::scope(|s| {
+        let oembed_handle = s.spawn(|| get_text(&oembed_url, None));
+        let innertube_handles: Vec<_> = video_id
+            .as_ref()
+            .map(|vid| {
+                let ios_body = serde_json::json!({
+                    "videoId": vid,
+                    "contentCheckOk": true,
+                    "racyCheckOk": true,
+                    "context": {
+                        "client": {
+                            "clientName": "IOS",
+                            "clientVersion": "20.10.4",
+                            "deviceMake": "Apple",
+                            "deviceModel": "iPhone16,2",
+                            "osName": "iPhone",
+                            "osVersion": "18.3.1.22D72",
+                            "hl": "en",
+                            "gl": "US"
+                        }
+                    }
+                })
+                .to_string();
+
+                let android_vr_body = serde_json::json!({
+                    "videoId": vid,
+                    "contentCheckOk": true,
+                    "racyCheckOk": true,
+                    "context": {
+                        "client": {
+                            "clientName": "ANDROID_VR",
+                            "clientVersion": "1.61.48",
+                            "deviceMake": "Oculus",
+                            "deviceModel": "Quest 3",
+                            "osName": "Android",
+                            "osVersion": "12L",
+                            "androidSdkVersion": 32,
+                            "hl": "en",
+                            "gl": "US"
+                        }
+                    }
+                })
+                .to_string();
+
+                let android_body = serde_json::json!({
+                    "videoId": vid,
+                    "contentCheckOk": true,
+                    "racyCheckOk": true,
+                    "context": {
+                        "client": {
+                            "clientName": "ANDROID",
+                            "clientVersion": "20.10.38",
+                            "androidSdkVersion": 34,
+                            "hl": "en",
+                            "gl": "US"
+                        }
+                    }
+                })
+                .to_string();
+
+                let attempts = [
+                    (
+                        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                        ios_body,
+                        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)",
+                        "5",
+                        "20.10.4",
+                    ),
+                    (
+                        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                        android_vr_body,
+                        "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                        "28",
+                        "1.61.48",
+                    ),
+                    (
+                        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                        android_body,
+                        "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+                        "3",
+                        "20.10.38",
+                    ),
+                ];
+
+                attempts
+                    .into_iter()
+                    .map(|(endpoint, body, ua, client_id, client_ver)| {
+                        s.spawn(move || {
+                            post_json(
+                                endpoint,
+                                &body,
+                                Some(ua),
+                                &[
+                                    ("Origin", "https://www.youtube.com"),
+                                    ("X-YouTube-Client-Name", client_id),
+                                    ("X-YouTube-Client-Version", client_ver),
+                                ],
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        if let Ok(Ok(oembed_str)) = oembed_handle.join() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&oembed_str) {
+                if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
+                    title = t.to_string();
+                }
+                if let Some(a) = val.get("author_name").and_then(|v| v.as_str()) {
+                    author = Some(a.to_string());
+                }
+                if let Some(th) = val.get("thumbnail_url").and_then(|v| v.as_str()) {
+                    thumbnail_url = Some(th.to_string());
                 }
             }
-        })
-        .to_string();
+        }
 
-        let ios_body = serde_json::json!({
-            "videoId": vid,
-            "contentCheckOk": true,
-            "racyCheckOk": true,
-            "context": {
-                "client": {
-                    "clientName": "IOS",
-                    "clientVersion": "20.10.4",
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.3.1.22D72",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            }
-        })
-        .to_string();
-
-        let android_vr_body = serde_json::json!({
-            "videoId": vid,
-            "contentCheckOk": true,
-            "racyCheckOk": true,
-            "context": {
-                "client": {
-                    "clientName": "ANDROID_VR",
-                    "clientVersion": "1.61.48",
-                    "deviceMake": "Oculus",
-                    "deviceModel": "Quest 3",
-                    "osName": "Android",
-                    "osVersion": "12L",
-                    "androidSdkVersion": 32,
-                    "hl": "en",
-                    "gl": "US"
-                }
-            }
-        })
-        .to_string();
-
-        let attempts = [
-            (
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                ios_body,
-                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)",
-                "5",
-                "20.10.4",
-            ),
-            (
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                android_vr_body,
-                "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                "28",
-                "1.61.48",
-            ),
-            (
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                android_body,
-                "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-                "3",
-                "20.10.38",
-            ),
-        ];
-
-        for (endpoint, body, ua, client_id, client_ver) in attempts {
-            match post_json(
-                endpoint,
-                &body,
-                Some(ua),
-                &[
-                    ("Origin", "https://www.youtube.com"),
-                    ("X-YouTube-Client-Name", client_id),
-                    ("X-YouTube-Client-Version", client_ver),
-                ],
-            ) {
-                Ok(resp_str) => {
+        for h in innertube_handles {
+            match h.join() {
+                Ok(Ok(resp_str)) => {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp_str) {
                         extract_youtube_player_json(
                             &val,
@@ -396,22 +448,13 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
                             &mut duration_secs,
                             &mut qualities,
                         );
-                        // Stop early only once we already have an unlocked HD (720p+) muxed/HLS stream
-                        let has_hd_hls = qualities
-                            .iter()
-                            .any(|q| q.is_hls && q.has_audio && q.resolution.1 >= 720);
-                        let has_muxed = qualities.iter().any(|q| !q.is_audio_only && q.has_audio);
-                        if has_hd_hls && has_muxed {
-                            break;
-                        }
                     }
                 }
-                Err(e) => {
-                    last_err = Some(e);
-                }
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => {}
             }
         }
-    }
+    });
 
     // 2B. Merge any live browser-authenticated HD/4K streams captured by Chrome/Brave/Edge/Firefox
     let mut browser_unlocked_hd = false;

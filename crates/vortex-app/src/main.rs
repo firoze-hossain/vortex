@@ -349,6 +349,12 @@ fn main() {
     run_desktop_gui(engine, is_demo);
 }
 
+enum PickerResult {
+    TorrentFile(PathBuf),
+    DefaultFolder(PathBuf),
+    ModalSaveFolder(PathBuf),
+}
+
 struct VortexDesktopApp {
     engine_arc: Arc<Mutex<VortexEngine>>,
     is_demo: bool,
@@ -361,6 +367,8 @@ struct VortexDesktopApp {
     modifiers: ModifiersState,
     preview_tx: mpsc::Sender<Result<MediaPreview, String>>,
     preview_rx: mpsc::Receiver<Result<MediaPreview, String>>,
+    picker_tx: mpsc::Sender<PickerResult>,
+    picker_rx: mpsc::Receiver<PickerResult>,
     clip_rx: mpsc::Receiver<String>,
     clip_enabled: Arc<AtomicBool>,
     auto_preview_pending: Option<(String, Instant)>,
@@ -438,6 +446,31 @@ impl VortexDesktopApp {
         while let Ok(res) = self.preview_rx.try_recv() {
             if let ActiveModal::AddUrl(st) = &mut self.view.modal {
                 st.set_preview_result(res);
+            }
+        }
+
+        while let Ok(picked) = self.picker_rx.try_recv() {
+            match picked {
+                PickerResult::TorrentFile(path) => {
+                    if let ActiveModal::AddTorrent(st) = &mut self.view.modal {
+                        st.input = path.to_string_lossy().to_string();
+                        st.error = None;
+                    }
+                }
+                PickerResult::DefaultFolder(dir) => {
+                    let target = normalize_vortex_download_dir(dir);
+                    let mut eng = self.engine_arc.lock().unwrap();
+                    eng.config.download_dir = target;
+                    eng.save_persisted();
+                }
+                PickerResult::ModalSaveFolder(dir) => {
+                    let target = normalize_vortex_download_dir(dir);
+                    match &mut self.view.modal {
+                        ActiveModal::AddUrl(st) => st.custom_save_dir = Some(target),
+                        ActiveModal::AddTorrent(st) => st.custom_save_dir = Some(target),
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -620,7 +653,7 @@ impl ApplicationHandler for VortexDesktopApp {
                         self.apply_clipboard_paste();
                     }
                     ViewCommand::Modal(act) => {
-                        process_modal_action(act, &mut self.view, &self.engine_arc, &self.preview_tx);
+                        process_modal_action(act, &mut self.view, &self.engine_arc, &self.preview_tx, &self.picker_tx);
                     }
                     ViewCommand::None => {
                         // Drag window by empty top toolbar strip (outside toolbar buttons)
@@ -760,6 +793,7 @@ fn run_desktop_gui(engine_init: VortexEngine, is_demo: bool) {
     };
 
     let (preview_tx, preview_rx) = mpsc::channel::<Result<MediaPreview, String>>();
+    let (picker_tx, picker_rx) = mpsc::channel::<PickerResult>();
     let (clip_tx, clip_rx) = mpsc::channel::<String>();
     let clip_enabled = Arc::new(AtomicBool::new(
         engine_arc.lock().unwrap().config.clipboard_monitor,
@@ -809,6 +843,8 @@ fn run_desktop_gui(engine_init: VortexEngine, is_demo: bool) {
                 modifiers: ModifiersState::default(),
                 preview_tx,
                 preview_rx,
+                picker_tx,
+                picker_rx,
                 clip_rx,
                 clip_enabled,
                 auto_preview_pending: None,
@@ -845,24 +881,31 @@ fn process_modal_action(
     view: &mut VortexView,
     engine_arc: &Arc<Mutex<VortexEngine>>,
     preview_tx: &mpsc::Sender<Result<MediaPreview, String>>,
+    picker_tx: &mpsc::Sender<PickerResult>,
 ) {
     match act {
         ModalAction::RequestBrowseTorrent => {
-            if let Some(path) = clipboard::pick_torrent_file() {
-                if let ActiveModal::AddTorrent(st) = &mut view.modal {
-                    st.input = path.to_string_lossy().to_string();
-                    st.error = None;
-                }
-            }
+            let tx = picker_tx.clone();
+            thread::Builder::new()
+                .name("vortex-file-picker".into())
+                .spawn(move || {
+                    if let Some(path) = clipboard::pick_torrent_file() {
+                        let _ = tx.send(PickerResult::TorrentFile(path));
+                    }
+                })
+                .ok();
         }
         ModalAction::ChooseDefaultDownloadFolder => {
             let current_dir = engine_arc.lock().unwrap().config.download_dir.clone();
-            if let Some(dir) = clipboard::pick_download_folder(Some(&current_dir)) {
-                let target = normalize_vortex_download_dir(dir);
-                let mut eng = engine_arc.lock().unwrap();
-                eng.config.download_dir = target;
-                eng.save_persisted();
-            }
+            let tx = picker_tx.clone();
+            thread::Builder::new()
+                .name("vortex-folder-picker".into())
+                .spawn(move || {
+                    if let Some(dir) = clipboard::pick_download_folder(Some(&current_dir)) {
+                        let _ = tx.send(PickerResult::DefaultFolder(dir));
+                    }
+                })
+                .ok();
         }
         ModalAction::ChooseModalSaveFolder => {
             let current_dir = match &view.modal {
@@ -871,14 +914,15 @@ fn process_modal_action(
                 _ => None,
             }
             .unwrap_or_else(|| engine_arc.lock().unwrap().config.download_dir.clone());
-            if let Some(dir) = clipboard::pick_download_folder(Some(&current_dir)) {
-                let target = normalize_vortex_download_dir(dir);
-                match &mut view.modal {
-                    ActiveModal::AddUrl(st) => st.custom_save_dir = Some(target),
-                    ActiveModal::AddTorrent(st) => st.custom_save_dir = Some(target),
-                    _ => {}
-                }
-            }
+            let tx = picker_tx.clone();
+            thread::Builder::new()
+                .name("vortex-folder-picker".into())
+                .spawn(move || {
+                    if let Some(dir) = clipboard::pick_download_folder(Some(&current_dir)) {
+                        let _ = tx.send(PickerResult::ModalSaveFolder(dir));
+                    }
+                })
+                .ok();
         }
         ModalAction::PlayMediaFile(path) => {
             clipboard::open_media_file(&path);
