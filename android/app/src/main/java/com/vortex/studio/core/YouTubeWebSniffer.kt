@@ -60,11 +60,27 @@ object YouTubeWebSniffer {
         return builder.build().toString()
     }
 
+    private fun extractVideoId(url: String): String? {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase().orEmpty()
+        if (host.contains("youtu.be")) {
+            return uri.lastPathSegment?.take(11)
+        }
+        uri.getQueryParameter("v")?.let { if (it.length >= 11) return it.take(11) }
+        val segs = uri.pathSegments
+        val idx = segs.indexOfFirst { it == "shorts" || it == "embed" || it == "live" }
+        if (idx >= 0 && idx + 1 < segs.size) return segs[idx + 1].take(11)
+        return null
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun sniff(context: Context, pageUrl: String): String? = suspendCancellableCoroutine { cont ->
         val mainHandler = Handler(Looper.getMainLooper())
         val finished = AtomicBoolean(false)
         val captured = ConcurrentHashMap<String, JSONObject>()
+        val targetUrl = extractVideoId(pageUrl)?.let {
+            "https://www.youtube.com/embed/$it?autoplay=1&mute=1&playsinline=1"
+        } ?: pageUrl
 
         mainHandler.post {
             val webView = WebView(context.applicationContext)
@@ -91,6 +107,8 @@ object YouTubeWebSniffer {
                 domStorageEnabled = true
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                // Match vortex-core http.rs DEFAULT_USER_AGENT so YouTube PO-Token & session bind identically
+                userAgentString = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             }
 
             webView.webViewClient = object : WebViewClient() {
@@ -130,6 +148,8 @@ object YouTubeWebSniffer {
 
                     val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return null
                     val itag = uri.getQueryParameter("itag").orEmpty()
+                    // Skip SABR / UMP control chunks that lack an itag (cannot be downloaded via plain HTTP GET)
+                    if (itag.isEmpty()) return null
                     val mime = (uri.getQueryParameter("mime") ?: "video/mp4").substringBefore(';')
                     val clen = uri.getQueryParameter("clen")?.toLongOrNull() ?: 0L
                     val cleaned = cleanGoogleVideoUrl(raw)
@@ -167,7 +187,7 @@ object YouTubeWebSniffer {
             }
 
             mainHandler.postDelayed({ finishNow() }, 6500)
-            webView.loadUrl(pageUrl)
+            webView.loadUrl(targetUrl)
 
             cont.invokeOnCancellation {
                 finishNow()

@@ -51,6 +51,7 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
         cfg.mediaTypesRequiringUserActionForPlayback = []
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: cfg)
+        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         wv.navigationDelegate = self
         self.webView = wv
 
@@ -60,7 +61,8 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
         self.timeoutWork = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: timeout)
 
-        if let target = URL(string: url) {
+        let loadStr = Self.extractVideoId(url).map { "https://www.youtube.com/embed/\($0)?autoplay=1&mute=1&playsinline=1" } ?? url
+        if let target = URL(string: loadStr) {
             wv.load(URLRequest(url: target))
         } else {
             finish()
@@ -88,6 +90,7 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
         guard var comps = URLComponents(string: raw) else { return }
         let items = comps.queryItems ?? []
         let itag = items.first(where: { $0.name == "itag" })?.value ?? ""
+        if itag.isEmpty { return }
         let mime = (items.first(where: { $0.name == "mime" })?.value ?? "video/mp4").components(separatedBy: ";").first ?? "video/mp4"
         let clen = UInt64(items.first(where: { $0.name == "clen" })?.value ?? "0") ?? 0
 
@@ -134,6 +137,18 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
         } else {
             cb(nil)
         }
+    }
+
+    private static func extractVideoId(_ url: String) -> String? {
+        guard let comps = URLComponents(string: url) else { return nil }
+        if (comps.host ?? "").lowercased().contains("youtu.be") {
+            let seg = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return seg.isEmpty ? nil : String(seg.prefix(11))
+        }
+        if let v = comps.queryItems?.first(where: { $0.name == "v" })?.value, v.count >= 11 {
+            return String(v.prefix(11))
+        }
+        return nil
     }
 
     private static func metaForItag(_ itag: String, mime: String) -> (label: String, w: Int, h: Int, hasAudio: Bool, isAudioOnly: Bool) {
