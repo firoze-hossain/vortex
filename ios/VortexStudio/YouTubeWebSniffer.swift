@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import WebKit
 
 final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
@@ -57,18 +58,28 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
 
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: cfg)
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 2, height: 2), configuration: cfg)
+        wv.alpha = 0.01
         wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         wv.navigationDelegate = self
+        if let win = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap({ $0.windows })
+            .first(where: { $0.isKeyWindow }) ?? UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap({ $0.windows })
+            .first {
+            win.addSubview(wv)
+        }
         self.webView = wv
 
         let timeout = DispatchWorkItem { [weak self] in
             self?.finish()
         }
         self.timeoutWork = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.5, execute: timeout)
 
-        let loadStr = Self.extractVideoId(url).map { "https://m.youtube.com/watch?v=\($0)" } ?? url
+        let loadStr = Self.extractVideoId(url).map { "https://www.youtube.com/watch?v=\($0)" } ?? url
         if let target = URL(string: loadStr) {
             wv.load(URLRequest(url: target))
         } else {
@@ -130,6 +141,7 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
         timeoutWork?.cancel()
         timeoutWork = nil
         webView?.stopLoading()
+        webView?.removeFromSuperview()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "vortexSniff")
         webView = nil
 

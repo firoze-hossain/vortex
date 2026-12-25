@@ -1,10 +1,13 @@
 package com.vortex.studio.core
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -13,11 +16,24 @@ import android.webkit.WebViewClient
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 object YouTubeWebSniffer {
+    private const val DESKTOP_UA =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private var activityRef: WeakReference<Activity>? = null
+
+    fun registerActivity(activity: Activity) {
+        activityRef = WeakReference(activity)
+    }
+
     private data class ItagMeta(
         val label: String,
         val w: Int,
@@ -48,18 +64,6 @@ object YouTubeWebSniffer {
         "251" to ItagMeta("Audio Opus (160k)", 0, 0, hasAudio = true, isAudioOnly = true),
     )
 
-    private fun cleanGoogleVideoUrl(rawUrl: String): String {
-        val uri = Uri.parse(rawUrl)
-        val builder = uri.buildUpon().clearQuery()
-        for (key in uri.queryParameterNames) {
-            if (key in setOf("range", "rn", "rbuf", "ump", "srfvp")) continue
-            for (v in uri.getQueryParameters(key)) {
-                builder.appendQueryParameter(key, v)
-            }
-        }
-        return builder.build().toString()
-    }
-
     private fun extractVideoId(url: String): String? {
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
         val host = uri.host?.lowercase().orEmpty()
@@ -73,23 +77,88 @@ object YouTubeWebSniffer {
         return null
     }
 
+    private fun cleanGoogleVideoUrl(rawUrl: String): String {
+        val uri = Uri.parse(rawUrl)
+        val builder = uri.buildUpon().clearQuery()
+        for (key in uri.queryParameterNames) {
+            if (key in setOf("range", "rn", "rbuf", "ump", "srfvp")) continue
+            for (v in uri.getQueryParameters(key)) {
+                builder.appendQueryParameter(key, v)
+            }
+        }
+        return builder.build().toString()
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun sniff(context: Context, pageUrl: String): String? = suspendCancellableCoroutine { cont ->
         val mainHandler = Handler(Looper.getMainLooper())
         val finished = AtomicBoolean(false)
         val captured = ConcurrentHashMap<String, JSONObject>()
         val targetUrl = extractVideoId(pageUrl)?.let {
-            "https://m.youtube.com/watch?v=$it"
+            "https://www.youtube.com/watch?v=$it"
         } ?: pageUrl
 
         mainHandler.post {
-            val webView = WebView(context.applicationContext)
+            val hostActivity = activityRef?.get()
+            val webView = WebView(hostActivity ?: context.applicationContext).apply {
+                alpha = 0.01f
+            }
+            val decor = hostActivity?.window?.decorView as? ViewGroup
+            decor?.addView(webView, ViewGroup.LayoutParams(2, 2))
+
+            fun recordStreamUrl(raw: String) {
+                val low = raw.lowercase()
+                if (low.contains(".m3u8")) {
+                    captured[raw] = JSONObject().apply {
+                        put("label", "HLS Stream [Browser Auth]")
+                        put("resolution", JSONArray().put(1920).put(1080))
+                        put("mime_type", "application/x-mpegURL")
+                        put("estimated_size_bytes", 0L)
+                        put("url", raw)
+                        put("bitrate_kbps", 0)
+                        put("is_audio_only", false)
+                        put("is_hls", true)
+                        put("has_audio", true)
+                    }
+                    return
+                }
+                if (!low.contains("googlevideo.com/videoplayback")) return
+                val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return
+                val itag = uri.getQueryParameter("itag").orEmpty()
+                if (itag.isEmpty()) return
+                val mime = (uri.getQueryParameter("mime") ?: "video/mp4").substringBefore(';')
+                val clen = uri.getQueryParameter("clen")?.toLongOrNull() ?: 0L
+                val cleaned = cleanGoogleVideoUrl(raw)
+                val meta = itagTable[itag] ?: ItagMeta(
+                    label = when {
+                        mime.contains("audio") -> "Audio ($itag)"
+                        else -> "MP4 ($itag)"
+                    },
+                    w = if (mime.contains("audio")) 0 else 1280,
+                    h = if (mime.contains("audio")) 0 else 720,
+                    hasAudio = mime.contains("audio"),
+                    isAudioOnly = mime.contains("audio"),
+                )
+                captured[cleaned] = JSONObject().apply {
+                    put("label", "${meta.label} [Browser Auth]")
+                    put("resolution", JSONArray().put(meta.w).put(meta.h))
+                    put("mime_type", mime)
+                    put("estimated_size_bytes", clen)
+                    put("url", cleaned)
+                    put("bitrate_kbps", 0)
+                    put("is_audio_only", meta.isAudioOnly)
+                    put("is_hls", false)
+                    put("has_audio", meta.hasAudio)
+                }
+            }
+
             fun finishNow() {
                 if (!finished.compareAndSet(false, true)) return
                 mainHandler.post {
                     runCatching {
                         webView.stopLoading()
                         webView.loadUrl("about:blank")
+                        (webView.parent as? ViewGroup)?.removeView(webView)
                         webView.destroy()
                     }
                     if (captured.isEmpty()) {
@@ -107,93 +176,74 @@ object YouTubeWebSniffer {
                 domStorageEnabled = true
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                // Match vortex-core http.rs DEFAULT_USER_AGENT so YouTube PO-Token & session bind identically
-                userAgentString = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                userAgentString = DESKTOP_UA
             }
 
+            val jsBridge = object {
+                @JavascriptInterface
+                fun onVideoSrc(src: String) {
+                    if (src.startsWith("http")) {
+                        recordStreamUrl(src)
+                        mainHandler.postDelayed({ finishNow() }, 400)
+                    }
+                }
+            }
+            webView.addJavascriptInterface(jsBridge, "VortexSniffBridge")
+
             webView.webViewClient = object : WebViewClient() {
-                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                    view?.evaluateJavascript(
-                        "try{Object.defineProperty(window,'MediaSource',{get:function(){return undefined;}});Object.defineProperty(window,'ManagedMediaSource',{get:function(){return undefined;}});}catch(e){window.MediaSource=undefined;window.ManagedMediaSource=undefined;}",
-                        null,
-                    )
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    // Mute & trigger playback so YouTube falls back to progressive MP4 with PO-Token
-                    view?.evaluateJavascript(
-                        "(function(){try{window.MediaSource=undefined;window.ManagedMediaSource=undefined;}catch(e){}var v=document.querySelector('video');if(v){v.muted=true;v.play().catch(function(){});}})();",
-                        null,
-                    )
-                }
-
                 override fun shouldInterceptRequest(
                     view: WebView?,
                     request: WebResourceRequest?,
                 ): WebResourceResponse? {
                     val raw = request?.url?.toString() ?: return null
                     val low = raw.lowercase()
-                    val isGv = low.contains("googlevideo.com/videoplayback")
-                    val isHls = low.contains(".m3u8")
-                    if (!isGv && !isHls) return null
 
-                    if (isHls) {
-                        captured[raw] = JSONObject().apply {
-                            put("label", "HLS Stream [Browser Auth]")
-                            put("resolution", JSONArray().put(1920).put(1080))
-                            put("mime_type", "application/x-mpegURL")
-                            put("estimated_size_bytes", 0L)
-                            put("url", raw)
-                            put("bitrate_kbps", 0)
-                            put("is_audio_only", false)
-                            put("is_hls", true)
-                            put("has_audio", true)
+                    // Inject MediaSource=undefined into main YouTube watch HTML BEFORE base.js runs!
+                    if (request.isForMainFrame && low.contains("youtube.com/watch")) {
+                        runCatching {
+                            val conn = (URL(raw).openConnection() as HttpURLConnection).apply {
+                                setRequestProperty("User-Agent", DESKTOP_UA)
+                                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                                connectTimeout = 5000
+                                readTimeout = 5000
+                            }
+                            val html = conn.inputStream.bufferedReader().readText()
+                            val inject = "<script>try{Object.defineProperty(window,'MediaSource',{get:function(){return undefined;}});Object.defineProperty(window,'ManagedMediaSource',{get:function(){return undefined;}});}catch(e){window.MediaSource=undefined;}</script>"
+                            val patched = if (html.contains("<head>")) {
+                                html.replaceFirst("<head>", "<head>$inject")
+                            } else {
+                                inject + html
+                            }
+                            return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(patched.toByteArray(Charsets.UTF_8)))
                         }
-                        mainHandler.postDelayed({ finishNow() }, 900)
-                        return null
                     }
 
-                    val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return null
-                    val itag = uri.getQueryParameter("itag").orEmpty()
-                    // Skip SABR / UMP control chunks that lack an itag (cannot be downloaded via plain HTTP GET)
-                    if (itag.isEmpty()) return null
-                    val mime = (uri.getQueryParameter("mime") ?: "video/mp4").substringBefore(';')
-                    val clen = uri.getQueryParameter("clen")?.toLongOrNull() ?: 0L
-                    val cleaned = cleanGoogleVideoUrl(raw)
-                    val meta = itagTable[itag] ?: ItagMeta(
-                        label = when {
-                            mime.contains("audio") -> if (itag.isNotEmpty()) "Audio ($itag)" else "Audio Stream"
-                            itag.isNotEmpty() -> "MP4 ($itag)"
-                            else -> "Video Stream"
-                        },
-                        w = if (mime.contains("audio")) 0 else 1280,
-                        h = if (mime.contains("audio")) 0 else 720,
-                        hasAudio = mime.contains("audio"),
-                        isAudioOnly = mime.contains("audio"),
-                    )
-
-                    captured[cleaned] = JSONObject().apply {
-                        put("label", "${meta.label} [Browser Auth]")
-                        put("resolution", JSONArray().put(meta.w).put(meta.h))
-                        put("mime_type", mime)
-                        put("estimated_size_bytes", clen)
-                        put("url", cleaned)
-                        put("bitrate_kbps", 0)
-                        put("is_audio_only", meta.isAudioOnly)
-                        put("is_hls", false)
-                        put("has_audio", meta.hasAudio)
-                    }
-
-                    val hasVideo = captured.values.any { !it.optBoolean("is_audio_only") }
-                    val hasAudio = captured.values.any { it.optBoolean("has_audio") }
-                    if (hasVideo && hasAudio) {
-                        mainHandler.postDelayed({ finishNow() }, 700)
+                    if (low.contains("googlevideo.com/videoplayback") || low.contains(".m3u8")) {
+                        recordStreamUrl(raw)
+                        val hasMuxedOrHls = captured.values.any { !it.optBoolean("is_audio_only") && it.optBoolean("has_audio") }
+                        val hasVideoAndAudio = captured.values.any { !it.optBoolean("is_audio_only") } &&
+                            captured.values.any { it.optBoolean("has_audio") }
+                        if (hasMuxedOrHls || hasVideoAndAudio) {
+                            mainHandler.postDelayed({ finishNow() }, 700)
+                        }
                     }
                     return null
                 }
             }
 
-            mainHandler.postDelayed({ finishNow() }, 6500)
+            // Periodically nudge muted playback and read direct <video src>
+            val pollTask = object : Runnable {
+                override fun run() {
+                    if (finished.get()) return
+                    webView.evaluateJavascript(
+                        "(function(){var v=document.querySelector('video');if(v){v.muted=true;if(v.paused){v.play().catch(function(){});}if(v.currentSrc&&v.currentSrc.indexOf('http')===0){VortexSniffBridge.onVideoSrc(v.currentSrc);}}})();",
+                        null,
+                    )
+                    mainHandler.postDelayed(this, 600)
+                }
+            }
+            mainHandler.postDelayed(pollTask, 800)
+            mainHandler.postDelayed({ finishNow() }, 8500)
             webView.loadUrl(targetUrl)
 
             cont.invokeOnCancellation {
