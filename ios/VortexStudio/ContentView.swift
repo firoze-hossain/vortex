@@ -293,7 +293,9 @@ struct AddUrlSheet: View {
                                 .clipped()
                                 .cornerRadius(8)
                         }
-                        if let qs = prev.qualities {
+                        if let rawQs = prev.qualities {
+                            let unlocked = rawQs.filter { !$0.label.contains("[PO-Token Gated]") }
+                            let qs = unlocked.isEmpty ? rawQs : unlocked
                             ForEach(Array(qs.enumerated()), id: \.offset) { idx, q in
                                 let isGated = q.label.contains("[PO-Token Gated]")
                                 HStack {
@@ -322,7 +324,9 @@ struct AddUrlSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Download") {
-                        if let prev = bridge.previewResult, let qs = prev.qualities, !qs.isEmpty {
+                        if let prev = bridge.previewResult, let rawQs = prev.qualities, !rawQs.isEmpty {
+                            let unlocked = rawQs.filter { !$0.label.contains("[PO-Token Gated]") }
+                            let qs = unlocked.isEmpty ? rawQs : unlocked
                             let q = qs[min(selectedIdx, qs.count - 1)]
                             bridge.startStream(
                                 url: q.url,
@@ -337,7 +341,13 @@ struct AddUrlSheet: View {
                             dismiss()
                         }
                     }
-                    .disabled((bridge.previewResult?.qualities ?? []).isEmpty || (bridge.previewResult?.qualities?[min(selectedIdx, (bridge.previewResult?.qualities?.count ?? 1) - 1)].label.contains("[PO-Token Gated]") ?? false))
+                    .disabled({
+                        let rawQs = bridge.previewResult?.qualities ?? []
+                        let unlocked = rawQs.filter { !$0.label.contains("[PO-Token Gated]") }
+                        let qs = unlocked.isEmpty ? rawQs : unlocked
+                        if qs.isEmpty { return true }
+                        return qs[min(selectedIdx, qs.count - 1)].label.contains("[PO-Token Gated]")
+                    }())
                 }
             }
         }

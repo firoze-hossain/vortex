@@ -87,44 +87,65 @@ pub fn probe_url(url: &str, referer: Option<&str>) -> Result<ProbeResult, String
         }
     }
 
-    // Fallback: GET with Range: bytes=0-0 (many CDNs disable HEAD or omit Content-Length on HEAD)
-    let mut get_req = minreq::get(url)
-        .with_header("User-Agent", ua)
-        .with_header("Range", "bytes=0-0")
-        .with_timeout(8);
-    if is_browser_yt {
-        get_req = get_req
-            .with_header("Origin", "https://www.youtube.com")
-            .with_header("Referer", "https://www.youtube.com/");
-    } else if send_ref {
-        if let Some(r) = referer {
-            if !r.is_empty() {
-                get_req = get_req.with_header("Referer", r);
+    // Fallback: GET with Range: bytes=0-0 (with 3 retries for transient mobile DNS/socket errors)
+    let mut last_probe_err = String::new();
+    let mut resp_opt = None;
+    for attempt in 0..3 {
+        let mut get_req = minreq::get(url)
+            .with_header("User-Agent", ua)
+            .with_header("Range", "bytes=0-0")
+            .with_timeout(8);
+        if is_browser_yt {
+            get_req = get_req
+                .with_header("Origin", "https://www.youtube.com")
+                .with_header("Referer", "https://www.youtube.com/");
+        } else if send_ref {
+            if let Some(r) = referer {
+                if !r.is_empty() {
+                    get_req = get_req.with_header("Referer", r);
+                }
+            }
+        }
+
+        match get_req.send_lazy() {
+            Ok(r) if (200..400).contains(&r.status_code) => {
+                resp_opt = Some(r);
+                break;
+            }
+            Ok(r) => {
+                last_probe_err = format!("HTTP error status {}", r.status_code);
+                // Plain GET without Range fallback (some CDNs reject Range: 0-0 with 403/416)
+                let mut plain = minreq::get(url)
+                    .with_header("User-Agent", ua)
+                    .with_timeout(8);
+                if is_browser_yt {
+                    plain = plain
+                        .with_header("Origin", "https://www.youtube.com")
+                        .with_header("Referer", "https://www.youtube.com/");
+                } else if send_ref {
+                    if let Some(r) = referer {
+                        if !r.is_empty() {
+                            plain = plain.with_header("Referer", r);
+                        }
+                    }
+                }
+                if let Ok(pr) = plain.send_lazy() {
+                    if (200..400).contains(&pr.status_code) {
+                        resp_opt = Some(pr);
+                        break;
+                    }
+                }
+                break;
+            }
+            Err(e) => {
+                last_probe_err = format!("HTTP probe failed: {}", e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(400 * (attempt as u64 + 1)));
+                }
             }
         }
     }
-
-    let resp = match get_req.send_lazy() {
-        Ok(r) if (200..400).contains(&r.status_code) => r,
-        _ => {
-            // Final fallback: plain GET without Range (some CDNs reject Range: 0-0 with 403/416)
-            let mut plain = minreq::get(url)
-                .with_header("User-Agent", ua)
-                .with_timeout(8);
-            if is_browser_yt {
-                plain = plain
-                    .with_header("Origin", "https://www.youtube.com")
-                    .with_header("Referer", "https://www.youtube.com/");
-            } else if send_ref {
-                if let Some(r) = referer {
-                    if !r.is_empty() {
-                        plain = plain.with_header("Referer", r);
-                    }
-                }
-            }
-            plain.send_lazy().map_err(|e| format!("HTTP probe failed: {}", e))?
-        }
-    };
+    let resp = resp_opt.ok_or(last_probe_err)?;
 
     let status_code = resp.status_code;
     if status_code < 200 || status_code >= 400 {

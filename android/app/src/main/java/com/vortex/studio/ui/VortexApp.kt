@@ -595,7 +595,9 @@ private fun AddUrlDialog(
                         if (!prev.note.isNullOrBlank()) {
                             Text(prev.note, fontSize = 11.sp, color = AccentBlue)
                         }
-                        prev.qualities.forEachIndexed { idx, q ->
+                        val unlocked = prev.qualities.filter { !it.label.contains("[PO-Token Gated]") }
+                        val displayQualities = if (unlocked.isNotEmpty()) unlocked else prev.qualities
+                        displayQualities.forEachIndexed { idx, q ->
                             val isGated = q.label.contains("[PO-Token Gated]")
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -634,13 +636,15 @@ private fun AddUrlDialog(
         },
         confirmButton = {
             val ready = previewState as? PreviewLoadState.Ready
-            val selectedQ = ready?.preview?.qualities?.getOrNull(selectedQualityIdx)
+            val unlocked = ready?.preview?.qualities?.filter { !it.label.contains("[PO-Token Gated]") }.orEmpty()
+            val displayQualities = if (unlocked.isNotEmpty()) unlocked else ready?.preview?.qualities.orEmpty()
+            val selectedQ = displayQualities.getOrNull(selectedQualityIdx)
             val isGated = selectedQ?.label?.contains("[PO-Token Gated]") == true
             Button(
-                enabled = ready != null && ready.preview.qualities.isNotEmpty() && !isGated,
+                enabled = ready != null && displayQualities.isNotEmpty() && !isGated,
                 onClick = {
                     val prev = ready!!.preview
-                    val q = prev.qualities[selectedQualityIdx.coerceIn(0, prev.qualities.lastIndex)]
+                    val q = displayQualities[selectedQualityIdx.coerceIn(0, displayQualities.lastIndex)]
                     vm.startStream(
                         url = q.url,
                         filename = prev.suggestedFilename,

@@ -78,15 +78,16 @@ object YouTubeWebSniffer {
     }
 
     private fun cleanGoogleVideoUrl(rawUrl: String): String {
-        val uri = Uri.parse(rawUrl)
-        val builder = uri.buildUpon().clearQuery()
-        for (key in uri.queryParameterNames) {
-            if (key in setOf("range", "rn", "rbuf", "ump", "srfvp")) continue
-            for (v in uri.getQueryParameters(key)) {
-                builder.appendQueryParameter(key, v)
-            }
+        val qIdx = rawUrl.indexOf('?')
+        if (qIdx < 0) return rawUrl
+        val base = rawUrl.substring(0, qIdx)
+        val query = rawUrl.substring(qIdx + 1)
+        val drop = setOf("range", "rn", "rbuf", "ump", "srfvp")
+        val kept = query.split('&').filter { part ->
+            val key = part.substringBefore('=').lowercase()
+            part.isNotEmpty() && key !in drop
         }
-        return builder.build().toString()
+        return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
