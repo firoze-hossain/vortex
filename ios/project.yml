@@ -30,4 +30,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vortex.studio
         INFOPLIST_FILE: VortexStudio/Info.plist
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
         ENABLE_BITCODE: "NO"

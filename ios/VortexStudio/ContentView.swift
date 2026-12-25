@@ -259,7 +259,7 @@ struct AddUrlSheet: View {
             Form {
                 Section("URL") {
                     TextField("https://...", text: $urlText)
-                        .autocapitalization(.none)
+                        .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
                     HStack {
                         Button("Get Preview") { bridge.fetchPreview(url: urlText) }
@@ -352,7 +352,7 @@ struct AddTorrentSheet: View {
             Form {
                 Section("Magnet URI") {
                     TextField("magnet:?xt=urn:btih:...", text: $magnetText)
-                        .autocapitalization(.none)
+                        .textInputAutocapitalization(.never)
                 }
                 Section {
                     Button("Browse .torrent file...") { showFileImporter = true }
