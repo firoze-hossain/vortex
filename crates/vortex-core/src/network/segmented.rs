@@ -73,6 +73,9 @@ impl SegmentedDownload {
     pub fn new(id: u64, url: &str, filename: &str, total_size: u64, num_chunks: usize, resumable: bool) -> Self {
         let num_chunks = if !resumable || total_size < 256 * 1024 {
             1
+        } else if url.contains("googlevideo.com") {
+            // YouTube CDN rate-limits/403s excessive simultaneous Range connections per stream
+            num_chunks.clamp(1, 2)
         } else {
             num_chunks.clamp(1, 16)
         };

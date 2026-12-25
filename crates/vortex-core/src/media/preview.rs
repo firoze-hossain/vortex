@@ -511,6 +511,18 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
                 q.label = format!("{} [PO-Token Gated]", q.label.split(" (").next().unwrap_or(&q.label));
             }
         }
+        // Always place unlocked streams (HLS / 360p Direct / Browser Auth) BEFORE [PO-Token Gated] streams
+        qualities.sort_by_key(|q| {
+            let is_gated = q.label.contains("[PO-Token Gated]") as u8;
+            let is_browser = q.label.contains("[Browser Auth]") as u8;
+            (
+                is_gated,
+                q.is_audio_only as u8,
+                std::cmp::Reverse(is_browser),
+                std::cmp::Reverse(q.has_audio as u8),
+                std::cmp::Reverse(q.resolution.1),
+            )
+        });
     } else {
         attach_companion_audio_urls(&mut qualities, &raw_before_dedup);
     }
@@ -527,17 +539,26 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
 
     let note = if qualities.is_empty() {
         Some(format!(
-            "Could not extract unciphered streams ({}). Install yt-dlp or play in Brave/Chrome with Vortex extension.",
+            "Could not extract unciphered streams ({}).",
             last_err.unwrap_or_else(|| "ciphered/restricted".into())
         ))
     } else if has_unlocked_hd {
         Some(format!(
             "HD Ready: {} quality option(s) unlocked (up to {}p)",
-            qualities.len(),
-            qualities.iter().map(|q| q.resolution.1).max().unwrap_or(720)
+            qualities.iter().filter(|q| !q.label.contains("[PO-Token Gated]")).count(),
+            qualities
+                .iter()
+                .filter(|q| !q.label.contains("[PO-Token Gated]"))
+                .map(|q| q.resolution.1)
+                .max()
+                .unwrap_or(720)
         ))
     } else if adaptive_gated {
-        Some("360p MP4 Ready! Play at 1080p in Brave/Chrome/Firefox (extension) or install yt-dlp to unlock 1080p/4K.".into())
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            Some("Direct MP4/HLS Ready! (Adaptive 1080p/4K streams are YouTube PO-Token gated).".into())
+        } else {
+            Some("360p MP4 Ready! Play at 1080p in Brave/Chrome/Firefox (extension) or install yt-dlp to unlock 1080p/4K.".into())
+        }
     } else {
         Some(format!(
             "Ready: {} downloadable quality option(s) extracted",
