@@ -214,7 +214,7 @@ final class VortexBridge: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let raw = data.withUnsafeBytes { buf -> String in
                 guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return "{}" }
-                return Self.takeCString(vortex_start_torrent_bytes(base, buf.count, sequential))
+                return Self.takeCString(vortex_start_torrent_bytes(base, UInt(buf.count), sequential))
             }
             DispatchQueue.main.async {
                 self.handleActionResponse(raw, successMsg: "Started Torrent")
