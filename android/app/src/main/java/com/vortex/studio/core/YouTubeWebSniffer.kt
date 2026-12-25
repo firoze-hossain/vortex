@@ -79,7 +79,7 @@ object YouTubeWebSniffer {
         val finished = AtomicBoolean(false)
         val captured = ConcurrentHashMap<String, JSONObject>()
         val targetUrl = extractVideoId(pageUrl)?.let {
-            "https://www.youtube.com/embed/$it?autoplay=1&mute=1&playsinline=1"
+            "https://m.youtube.com/watch?v=$it"
         } ?: pageUrl
 
         mainHandler.post {
@@ -112,10 +112,17 @@ object YouTubeWebSniffer {
             }
 
             webView.webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    // Mute & trigger playback so YouTube BotGuard generates PO-Token streams
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     view?.evaluateJavascript(
-                        "(function(){var v=document.querySelector('video');if(v){v.muted=true;v.play().catch(function(){});}})();",
+                        "try{Object.defineProperty(window,'MediaSource',{get:function(){return undefined;}});Object.defineProperty(window,'ManagedMediaSource',{get:function(){return undefined;}});}catch(e){window.MediaSource=undefined;window.ManagedMediaSource=undefined;}",
+                        null,
+                    )
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    // Mute & trigger playback so YouTube falls back to progressive MP4 with PO-Token
+                    view?.evaluateJavascript(
+                        "(function(){try{window.MediaSource=undefined;window.ManagedMediaSource=undefined;}catch(e){}var v=document.querySelector('video');if(v){v.muted=true;v.play().catch(function(){});}})();",
                         null,
                     )
                 }

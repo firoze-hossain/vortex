@@ -634,8 +634,10 @@ private fun AddUrlDialog(
         },
         confirmButton = {
             val ready = previewState as? PreviewLoadState.Ready
+            val selectedQ = ready?.preview?.qualities?.getOrNull(selectedQualityIdx)
+            val isGated = selectedQ?.label?.contains("[PO-Token Gated]") == true
             Button(
-                enabled = ready != null && ready.preview.qualities.isNotEmpty(),
+                enabled = ready != null && ready.preview.qualities.isNotEmpty() && !isGated,
                 onClick = {
                     val prev = ready!!.preview
                     val q = prev.qualities[selectedQualityIdx.coerceIn(0, prev.qualities.lastIndex)]

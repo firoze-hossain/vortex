@@ -19,6 +19,13 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
 
         let js = """
         (function() {
+          try {
+            Object.defineProperty(window, 'MediaSource', { get: function() { return undefined; } });
+            Object.defineProperty(window, 'ManagedMediaSource', { get: function() { return undefined; } });
+          } catch(e) {
+            window.MediaSource = undefined;
+            window.ManagedMediaSource = undefined;
+          }
           function report(u) {
             if (typeof u === 'string' && (u.indexOf('googlevideo.com/videoplayback') !== -1 || u.indexOf('.m3u8') !== -1)) {
               try { window.webkit.messageHandlers.vortexSniff.postMessage(u); } catch(e) {}
@@ -61,7 +68,7 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
         self.timeoutWork = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: timeout)
 
-        let loadStr = Self.extractVideoId(url).map { "https://www.youtube.com/embed/\($0)?autoplay=1&mute=1&playsinline=1" } ?? url
+        let loadStr = Self.extractVideoId(url).map { "https://m.youtube.com/watch?v=\($0)" } ?? url
         if let target = URL(string: loadStr) {
             wv.load(URLRequest(url: target))
         } else {

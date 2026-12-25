@@ -337,7 +337,7 @@ struct AddUrlSheet: View {
                             dismiss()
                         }
                     }
-                    .disabled((bridge.previewResult?.qualities ?? []).isEmpty)
+                    .disabled((bridge.previewResult?.qualities ?? []).isEmpty || (bridge.previewResult?.qualities?[min(selectedIdx, (bridge.previewResult?.qualities?.count ?? 1) - 1)].label.contains("[PO-Token Gated]") ?? false))
                 }
             }
         }
