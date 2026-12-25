@@ -214,12 +214,13 @@ jobs:
           sed -i '' "s/MARKETING_VERSION: \".*\"/MARKETING_VERSION: \"${VORTEX_VERSION}\"/" ios/project.yml
           cd ios
           xcodegen generate
+          set -o pipefail
           xcodebuild -project VortexStudio.xcodeproj -scheme VortexStudio \
             -sdk iphoneos -destination "generic/platform=iOS" -configuration Release \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             -derivedDataPath build \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-            build
+            build 2>&1 | tee /tmp/xcode.log || { echo "=== XCODE ERRORS ==="; grep -n "error:" /tmp/xcode.log | head -n 40; exit 1; }
           mkdir -p Payload ../target/dist
           cp -R build/Build/Products/Release-iphoneos/VortexStudio.app Payload/
           zip -r "../target/dist/VortexStudio-${VORTEX_VERSION}-ios-unsigned.ipa" Payload
