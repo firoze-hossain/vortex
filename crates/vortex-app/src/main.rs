@@ -634,6 +634,20 @@ impl ApplicationHandler for VortexDesktopApp {
                     let mut eng = self.engine_arc.lock().unwrap();
                     self.view.handle_click_with_actions(px, py, &mut eng)
                 };
+                if !was_modal
+                    && matches!(&self.view.modal, ActiveModal::AddUrl(st) if st.url_input.is_empty())
+                    && self.engine_arc.lock().unwrap().config.clipboard_monitor
+                {
+                    if let Some(clip) = clipboard::read_clipboard_text() {
+                        let trimmed = clip.trim();
+                        if trimmed.starts_with("http://")
+                            || trimmed.starts_with("https://")
+                            || trimmed.starts_with("magnet:?")
+                        {
+                            self.trigger_url_preview(trimmed.to_string());
+                        }
+                    }
+                }
                 match cmd {
                     ViewCommand::Quit => event_loop.exit(),
                     ViewCommand::Minimize => {

@@ -587,7 +587,7 @@ private fun AddUrlDialog(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(140.dp)
+                                    .height(110.dp)
                                     .clip(RoundedCornerShape(8.dp)),
                             )
                         }

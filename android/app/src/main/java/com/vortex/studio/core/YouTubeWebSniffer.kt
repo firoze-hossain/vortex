@@ -6,7 +6,9 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -103,14 +105,24 @@ object YouTubeWebSniffer {
         val targetUrl = extractVideoId(pageUrl)?.let {
             "https://m.youtube.com/watch?v=$it"
         } ?: pageUrl
+        val fallbackUrl = extractVideoId(pageUrl)?.let {
+            "https://www.youtube.com/watch?v=$it"
+        }
 
         mainHandler.post {
             val hostActivity = activityRef?.get()
             val webView = WebView(hostActivity ?: context.applicationContext).apply {
                 alpha = 0.01f
+                isFocusable = false
+                isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            runCatching {
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
             }
             val decor = hostActivity?.window?.decorView as? ViewGroup
-            decor?.addView(webView, ViewGroup.LayoutParams(2, 2))
+            decor?.addView(webView, ViewGroup.LayoutParams(360, 240))
 
             fun recordStreamUrl(raw: String) {
                 val low = raw.lowercase()
@@ -217,19 +229,26 @@ object YouTubeWebSniffer {
                 }
             }
 
-            // Periodically nudge muted playback, tap play button if needed, and read direct <video src>
+            // Periodically nudge muted playback, tap consent/play buttons if needed, and hook fetch/XHR + <video src>
             val pollTask = object : Runnable {
                 override fun run() {
                     if (finished.get()) return
                     webView.evaluateJavascript(
-                        "(function(){var v=document.querySelector('video');if(v){v.muted=true;if(v.paused){v.play().catch(function(){});var btn=document.querySelector('.ytp-large-play-button,.player-control-play-pause-icon,button[aria-label*=\"Play\"]');if(btn)btn.click();}if(v.currentSrc&&v.currentSrc.indexOf('http')===0){VortexSniffBridge.onVideoSrc(v.currentSrc);}}})();",
+                        "(function(){try{if(!window.__vortexHooked){window.__vortexHooked=1;var of=window.fetch;window.fetch=function(i){try{var u=typeof i==='string'?i:(i&&i.url);if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(u);}catch(e){}return of.apply(this,arguments);};var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(u);}catch(e){}return ox.apply(this,arguments);};}var cb=document.querySelector('form[action*=\"consent\"] button,button[aria-label*=\"Accept all\"]');if(cb)cb.click();var mp=document.getElementById('movie_player');if(mp&&mp.mute&&mp.playVideo){try{mp.mute();mp.playVideo();}catch(e){}}var v=document.querySelector('video');if(v){v.muted=true;if(v.paused){v.play().catch(function(){});var btn=document.querySelector('.ytp-large-play-button,.player-control-play-pause-icon,button[aria-label*=\"Play\"]');if(btn)btn.click();}if(v.currentSrc&&v.currentSrc.indexOf('http')===0){VortexSniffBridge.onVideoSrc(v.currentSrc);}}}catch(e){}})();",
                         null,
                     )
                     mainHandler.postDelayed(this, 450)
                 }
             }
             mainHandler.postDelayed(pollTask, 600)
-            mainHandler.postDelayed({ finishNow() }, 12000)
+            if (fallbackUrl != null) {
+                mainHandler.postDelayed({
+                    if (!finished.get() && captured.isEmpty()) {
+                        webView.loadUrl(fallbackUrl)
+                    }
+                }, 6500)
+            }
+            mainHandler.postDelayed({ finishNow() }, 13000)
             webView.loadUrl(targetUrl)
 
             cont.invokeOnCancellation {
