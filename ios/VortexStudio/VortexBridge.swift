@@ -163,19 +163,47 @@ final class VortexBridge: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async {
             let raw = Self.takeCString(vortex_preview_url(trimmed))
-            DispatchQueue.main.async {
-                self.previewLoading = false
-                guard let data = raw.data(using: .utf8),
-                      let prev = try? JSONDecoder().decode(VortexPreview.self, from: data) else {
-                    self.previewError = "Failed to parse preview"
+            let isYoutube = trimmed.contains("youtube.com") || trimmed.contains("youtu.be")
+            if let data = raw.data(using: .utf8),
+               let prev = try? JSONDecoder().decode(VortexPreview.self, from: data),
+               prev.ok {
+                let hasUnlocked = (prev.qualities ?? []).contains { !$0.is_audio_only && !$0.label.contains("[PO-Token Gated]") }
+                if isYoutube && !hasUnlocked {
+                    YouTubeWebSniffer.sniff(url: trimmed) { sniffedJson in
+                        if let json = sniffedJson, !json.isEmpty {
+                            _ = Self.takeCString(vortex_report_sniffed_streams(trimmed, json))
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                let refreshed = Self.takeCString(vortex_preview_url(trimmed))
+                                DispatchQueue.main.async {
+                                    self.applyPreviewJson(refreshed)
+                                }
+                            }
+                        } else {
+                            DispatchQueue.main.async {
+                                self.applyPreviewJson(raw)
+                            }
+                        }
+                    }
                     return
                 }
-                if prev.ok {
-                    self.previewResult = prev
-                } else {
-                    self.previewError = prev.error ?? "Preview failed"
-                }
             }
+            DispatchQueue.main.async {
+                self.applyPreviewJson(raw)
+            }
+        }
+    }
+
+    private func applyPreviewJson(_ raw: String) {
+        self.previewLoading = false
+        guard let data = raw.data(using: .utf8),
+              let prev = try? JSONDecoder().decode(VortexPreview.self, from: data) else {
+            self.previewError = "Failed to parse preview"
+            return
+        }
+        if prev.ok {
+            self.previewResult = prev
+        } else {
+            self.previewError = prev.error ?? "Preview failed"
         }
     }
 

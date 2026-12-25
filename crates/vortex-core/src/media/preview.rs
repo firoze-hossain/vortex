@@ -50,6 +50,12 @@ fn preview_cache() -> &'static Mutex<HashMap<String, (Instant, MediaPreview)>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub fn invalidate_preview_cache(url: &str) {
+    if let Ok(mut cache) = preview_cache().lock() {
+        cache.remove(url.trim());
+    }
+}
+
 /// Fetches a live metadata + thumbnail preview for ANY pasted URL (YouTube, Vimeo, HTML5 page,
 /// `.m3u8` HLS playlist, direct `.mp4`/`.zip`/`.iso`, or `magnet:` link).
 pub fn fetch_url_preview(raw_url: &str) -> Result<MediaPreview, String> {

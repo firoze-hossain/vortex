@@ -97,7 +97,27 @@ class VortexViewModel(app: Application) : AndroidViewModel(app) {
         _previewState.value = PreviewLoadState.Loading
         viewModelScope.launch(Dispatchers.IO) {
             val raw = VortexNative.previewUrl(trimmed)
-            parsePreviewResponse(raw).fold(
+            val parsed = parsePreviewResponse(raw)
+            val prev = parsed.getOrNull()
+            val isYoutube = trimmed.contains("youtube.com") || trimmed.contains("youtu.be")
+            val hasUnlockedVideo = prev?.qualities?.any {
+                !it.isAudioOnly && !it.label.contains("[PO-Token Gated]")
+            } == true
+
+            if (isYoutube && !hasUnlockedVideo) {
+                val sniffedJson = YouTubeWebSniffer.sniff(getApplication(), trimmed)
+                if (!sniffedJson.isNullOrBlank()) {
+                    VortexNative.reportSniffedStreams(trimmed, sniffedJson)
+                    val refreshed = parsePreviewResponse(VortexNative.previewUrl(trimmed))
+                    refreshed.fold(
+                        onSuccess = { _previewState.value = PreviewLoadState.Ready(it) },
+                        onFailure = { _previewState.value = PreviewLoadState.Error(it.message ?: "Preview failed") },
+                    )
+                    return@launch
+                }
+            }
+
+            parsed.fold(
                 onSuccess = { _previewState.value = PreviewLoadState.Ready(it) },
                 onFailure = { _previewState.value = PreviewLoadState.Error(it.message ?: "Preview failed") },
             )

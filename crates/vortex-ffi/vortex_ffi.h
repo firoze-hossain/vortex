@@ -11,6 +11,7 @@ extern "C" {
 char* vortex_init(const char* data_dir, const char* download_dir);
 void vortex_tick(uint64_t delta_ms);
 char* vortex_preview_url(const char* url);
+char* vortex_report_sniffed_streams(const char* page_url, const char* json_qualities);
 char* vortex_start_stream(const char* json_req);
 char* vortex_start_magnet(const char* uri, bool sequential);
 char* vortex_start_torrent_bytes(const uint8_t* data, uintptr_t len, bool sequential);

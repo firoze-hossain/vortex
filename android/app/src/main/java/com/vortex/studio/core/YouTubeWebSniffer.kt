@@ -1,0 +1,173 @@
+package com.vortex.studio.core
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+
+object YouTubeWebSniffer {
+    private data class ItagMeta(
+        val label: String,
+        val w: Int,
+        val h: Int,
+        val hasAudio: Boolean,
+        val isAudioOnly: Boolean,
+    )
+
+    private val itagTable = mapOf(
+        "18" to ItagMeta("360p MP4 (Video+Audio)", 640, 360, hasAudio = true, isAudioOnly = false),
+        "22" to ItagMeta("720p MP4 (Video+Audio)", 1280, 720, hasAudio = true, isAudioOnly = false),
+        "37" to ItagMeta("1080p MP4 (Video+Audio)", 1920, 1080, hasAudio = true, isAudioOnly = false),
+        "137" to ItagMeta("1080p MP4 (HD Video)", 1920, 1080, hasAudio = false, isAudioOnly = false),
+        "299" to ItagMeta("1080p 60fps MP4", 1920, 1080, hasAudio = false, isAudioOnly = false),
+        "399" to ItagMeta("1080p AV1 Video", 1920, 1080, hasAudio = false, isAudioOnly = false),
+        "136" to ItagMeta("720p MP4 (HD Video)", 1280, 720, hasAudio = false, isAudioOnly = false),
+        "298" to ItagMeta("720p 60fps MP4", 1280, 720, hasAudio = false, isAudioOnly = false),
+        "135" to ItagMeta("480p MP4 (Video)", 854, 480, hasAudio = false, isAudioOnly = false),
+        "134" to ItagMeta("360p MP4 (Video)", 640, 360, hasAudio = false, isAudioOnly = false),
+        "248" to ItagMeta("1080p WebM (HD)", 1920, 1080, hasAudio = false, isAudioOnly = false),
+        "247" to ItagMeta("720p WebM (HD)", 1280, 720, hasAudio = false, isAudioOnly = false),
+        "271" to ItagMeta("1440p QHD WebM", 2560, 1440, hasAudio = false, isAudioOnly = false),
+        "308" to ItagMeta("1440p 60fps WebM", 2560, 1440, hasAudio = false, isAudioOnly = false),
+        "313" to ItagMeta("4K 2160p WebM", 3840, 2160, hasAudio = false, isAudioOnly = false),
+        "315" to ItagMeta("4K 2160p 60fps WebM", 3840, 2160, hasAudio = false, isAudioOnly = false),
+        "401" to ItagMeta("4K 2160p AV1", 3840, 2160, hasAudio = false, isAudioOnly = false),
+        "140" to ItagMeta("Audio M4A (128k)", 0, 0, hasAudio = true, isAudioOnly = true),
+        "251" to ItagMeta("Audio Opus (160k)", 0, 0, hasAudio = true, isAudioOnly = true),
+    )
+
+    private fun cleanGoogleVideoUrl(rawUrl: String): String {
+        val uri = Uri.parse(rawUrl)
+        val builder = uri.buildUpon().clearQuery()
+        for (key in uri.queryParameterNames) {
+            if (key in setOf("range", "rn", "rbuf", "ump", "srfvp")) continue
+            for (v in uri.getQueryParameters(key)) {
+                builder.appendQueryParameter(key, v)
+            }
+        }
+        return builder.build().toString()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    suspend fun sniff(context: Context, pageUrl: String): String? = suspendCancellableCoroutine { cont ->
+        val mainHandler = Handler(Looper.getMainLooper())
+        val finished = AtomicBoolean(false)
+        val captured = ConcurrentHashMap<String, JSONObject>()
+
+        mainHandler.post {
+            val webView = WebView(context.applicationContext)
+            fun finishNow() {
+                if (!finished.compareAndSet(false, true)) return
+                mainHandler.post {
+                    runCatching {
+                        webView.stopLoading()
+                        webView.loadUrl("about:blank")
+                        webView.destroy()
+                    }
+                    if (captured.isEmpty()) {
+                        if (cont.isActive) cont.resume(null)
+                    } else {
+                        val arr = JSONArray()
+                        captured.values.forEach { arr.put(it) }
+                        if (cont.isActive) cont.resume(arr.toString())
+                    }
+                }
+            }
+
+            webView.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            }
+
+            webView.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    // Mute & trigger playback so YouTube BotGuard generates PO-Token streams
+                    view?.evaluateJavascript(
+                        "(function(){var v=document.querySelector('video');if(v){v.muted=true;v.play().catch(function(){});}})();",
+                        null,
+                    )
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): WebResourceResponse? {
+                    val raw = request?.url?.toString() ?: return null
+                    val low = raw.lowercase()
+                    val isGv = low.contains("googlevideo.com/videoplayback")
+                    val isHls = low.contains(".m3u8")
+                    if (!isGv && !isHls) return null
+
+                    if (isHls) {
+                        captured[raw] = JSONObject().apply {
+                            put("label", "HLS Stream [Browser Auth]")
+                            put("resolution", JSONArray().put(1920).put(1080))
+                            put("mime_type", "application/x-mpegURL")
+                            put("estimated_size_bytes", 0L)
+                            put("url", raw)
+                            put("bitrate_kbps", 0)
+                            put("is_audio_only", false)
+                            put("is_hls", true)
+                            put("has_audio", true)
+                        }
+                        mainHandler.postDelayed({ finishNow() }, 900)
+                        return null
+                    }
+
+                    val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return null
+                    val itag = uri.getQueryParameter("itag").orEmpty()
+                    val mime = (uri.getQueryParameter("mime") ?: "video/mp4").substringBefore(';')
+                    val clen = uri.getQueryParameter("clen")?.toLongOrNull() ?: 0L
+                    val cleaned = cleanGoogleVideoUrl(raw)
+                    val meta = itagTable[itag] ?: ItagMeta(
+                        label = if (mime.contains("audio")) "Audio ($itag)" else "MP4 ($itag)",
+                        w = if (mime.contains("audio")) 0 else 1280,
+                        h = if (mime.contains("audio")) 0 else 720,
+                        hasAudio = mime.contains("audio"),
+                        isAudioOnly = mime.contains("audio"),
+                    )
+
+                    captured[cleaned] = JSONObject().apply {
+                        put("label", "${meta.label} [Browser Auth]")
+                        put("resolution", JSONArray().put(meta.w).put(meta.h))
+                        put("mime_type", mime)
+                        put("estimated_size_bytes", clen)
+                        put("url", cleaned)
+                        put("bitrate_kbps", 0)
+                        put("is_audio_only", meta.isAudioOnly)
+                        put("is_hls", false)
+                        put("has_audio", meta.hasAudio)
+                    }
+
+                    val hasVideo = captured.values.any { !it.optBoolean("is_audio_only") }
+                    val hasAudio = captured.values.any { it.optBoolean("has_audio") }
+                    if (hasVideo && hasAudio) {
+                        mainHandler.postDelayed({ finishNow() }, 700)
+                    }
+                    return null
+                }
+            }
+
+            mainHandler.postDelayed({ finishNow() }, 6500)
+            webView.loadUrl(pageUrl)
+
+            cont.invokeOnCancellation {
+                finishNow()
+            }
+        }
+    }
+}

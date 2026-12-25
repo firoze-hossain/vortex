@@ -188,6 +188,17 @@ pub fn core_preview_url(url: &str) -> String {
     }
 }
 
+pub fn core_report_sniffed_streams(page_url: &str, json_qualities: &str) -> String {
+    let qualities: Vec<vortex_core::sniffer::MediaStreamQuality> = match serde_json::from_str(json_qualities) {
+        Ok(q) => q,
+        Err(e) => return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+    };
+    let count = qualities.len();
+    vortex_core::sniffer::record_browser_streams(page_url, &qualities);
+    vortex_core::media::preview::invalidate_preview_cache(page_url);
+    serde_json::json!({ "ok": true, "count": count }).to_string()
+}
+
 pub fn core_start_stream(json_req: &str) -> String {
     let req: StreamStartReq = match serde_json::from_str(json_req) {
         Ok(r) => r,
@@ -490,6 +501,17 @@ pub extern "C" fn vortex_preview_url(url: *const c_char) -> *mut c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn vortex_report_sniffed_streams(
+    page_url: *const c_char,
+    json_qualities: *const c_char,
+) -> *mut c_char {
+    into_c_string(core_report_sniffed_streams(
+        &cstr_to_string(page_url),
+        &cstr_to_string(json_qualities),
+    ))
+}
+
+#[no_mangle]
 pub extern "C" fn vortex_start_stream(json_req: *const c_char) -> *mut c_char {
     into_c_string(core_start_stream(&cstr_to_string(json_req)))
 }
@@ -602,6 +624,18 @@ mod android_jni {
     ) -> jstring {
         let u = jstr(&mut env, url);
         ret_jstr(&env, core_preview_url(&u))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_vortex_studio_core_VortexNative_reportSniffedStreams(
+        mut env: JNIEnv,
+        _cls: JClass,
+        page_url: JString,
+        json_qualities: JString,
+    ) -> jstring {
+        let pu = jstr(&mut env, page_url);
+        let jq = jstr(&mut env, json_qualities);
+        ret_jstr(&env, core_report_sniffed_streams(&pu, &jq))
     }
 
     #[no_mangle]

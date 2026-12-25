@@ -7,6 +7,7 @@ object VortexNative {
 
     external fun init(dataDir: String, downloadDir: String): String
     external fun previewUrl(url: String): String
+    external fun reportSniffedStreams(pageUrl: String, jsonQualities: String): String
     external fun startStream(jsonReq: String): String
     external fun startMagnet(uri: String, sequential: Boolean): String
     external fun startTorrentBytes(data: ByteArray, sequential: Boolean): String
