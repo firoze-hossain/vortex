@@ -255,6 +255,9 @@ pub fn open_range_stream(
     let resp = req.send_lazy().map_err(|e| format!("HTTP stream connect error: {}", e))?;
     if resp.status_code < 200 || resp.status_code >= 400 {
         if resp.status_code == 403 && url.contains("googlevideo.com") {
+            if cfg!(any(target_os = "android", target_os = "ios")) {
+                return Err("YouTube 403 (PO-Token gated). Please select an unlocked MP4/HLS quality.".into());
+            }
             return Err("YouTube 403 (HD stream requires PO-Token). Use '360p MP4 (Direct)' or install yt-dlp / Browser Extension.".into());
         }
         return Err(format!("HTTP stream returned status {}", resp.status_code));

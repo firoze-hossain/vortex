@@ -295,11 +295,15 @@ struct AddUrlSheet: View {
                         }
                         if let qs = prev.qualities {
                             ForEach(Array(qs.enumerated()), id: \.offset) { idx, q in
+                                let isGated = q.label.contains("[PO-Token Gated]")
                                 HStack {
                                     VStack(alignment: .leading) {
-                                        Text(q.label).font(.subheadline)
-                                        Text(q.estimated_size_bytes > 0 ? formatBytes(q.estimated_size_bytes) : q.mime_type)
-                                            .font(.caption).foregroundColor(.secondary)
+                                        Text(q.label)
+                                            .font(.subheadline)
+                                            .foregroundColor(isGated ? .secondary : .primary)
+                                        Text(isGated ? "Blocked by YouTube PO-Token" : (q.estimated_size_bytes > 0 ? formatBytes(q.estimated_size_bytes) : q.mime_type))
+                                            .font(.caption)
+                                            .foregroundColor(isGated ? .orange : .secondary)
                                     }
                                     Spacer()
                                     if idx == selectedIdx {

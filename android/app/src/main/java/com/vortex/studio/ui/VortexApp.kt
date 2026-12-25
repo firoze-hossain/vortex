@@ -596,22 +596,34 @@ private fun AddUrlDialog(
                             Text(prev.note, fontSize = 11.sp, color = AccentBlue)
                         }
                         prev.qualities.forEachIndexed { idx, q ->
+                            val isGated = q.label.contains("[PO-Token Gated]")
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (idx == selectedQualityIdx) Color(0xFF1E3A5F) else CardDark)
+                                    .background(
+                                        when {
+                                            idx == selectedQualityIdx -> Color(0xFF1E3A5F)
+                                            isGated -> Color(0xFF131A26)
+                                            else -> CardDark
+                                        }
+                                    )
                                     .clickable { selectedQualityIdx = idx }
                                     .padding(8.dp),
                             ) {
                                 RadioButton(selected = idx == selectedQualityIdx, onClick = { selectedQualityIdx = idx })
                                 Column(Modifier.weight(1f)) {
-                                    Text(q.label, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                     Text(
-                                        if (q.estimatedSizeBytes > 0) formatBytes(q.estimatedSizeBytes) else q.mimeType,
+                                        q.label,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (isGated) Color(0xFF64748B) else Color(0xFFF8FAFC),
+                                    )
+                                    Text(
+                                        if (isGated) "Blocked by YouTube PO-Token" else if (q.estimatedSizeBytes > 0) formatBytes(q.estimatedSizeBytes) else q.mimeType,
                                         fontSize = 11.sp,
-                                        color = Color(0xFF94A3B8),
+                                        color = if (isGated) AccentAmber else Color(0xFF94A3B8),
                                     )
                                 }
                             }

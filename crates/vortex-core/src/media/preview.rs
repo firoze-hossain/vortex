@@ -379,6 +379,42 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
                 })
                 .to_string();
 
+                let tv_embedded_body = serde_json::json!({
+                    "videoId": vid,
+                    "contentCheckOk": true,
+                    "racyCheckOk": true,
+                    "context": {
+                        "client": {
+                            "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                            "clientVersion": "2.0",
+                            "hl": "en",
+                            "gl": "US"
+                        },
+                        "thirdParty": {
+                            "embedUrl": "https://www.youtube.com/"
+                        }
+                    }
+                })
+                .to_string();
+
+                let web_embedded_body = serde_json::json!({
+                    "videoId": vid,
+                    "contentCheckOk": true,
+                    "racyCheckOk": true,
+                    "context": {
+                        "client": {
+                            "clientName": "WEB_EMBEDDED_PLAYER",
+                            "clientVersion": "1.20250310.01.00",
+                            "hl": "en",
+                            "gl": "US"
+                        },
+                        "thirdParty": {
+                            "embedUrl": "https://www.youtube.com/"
+                        }
+                    }
+                })
+                .to_string();
+
                 let attempts = [
                     (
                         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
@@ -400,6 +436,20 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
                         "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
                         "3",
                         "20.10.38",
+                    ),
+                    (
+                        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                        tv_embedded_body,
+                        "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                        "85",
+                        "2.0",
+                    ),
+                    (
+                        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                        web_embedded_body,
+                        crate::network::http::DEFAULT_USER_AGENT,
+                        "56",
+                        "1.20250310.01.00",
                     ),
                 ];
 
