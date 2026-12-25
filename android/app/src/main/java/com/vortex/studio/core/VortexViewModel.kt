@@ -1,7 +1,10 @@
 package com.vortex.studio.core
 
 import android.app.Application
+import android.content.ContentValues
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -56,21 +59,60 @@ class VortexViewModel(app: Application) : AndroidViewModel(app) {
     private val _updateMessage = MutableStateFlow<String?>(null)
     val updateMessage: StateFlow<String?> = _updateMessage.asStateFlow()
 
+    private val exportedTaskIds = HashSet<Long>()
+
     init {
         val dataDir = File(app.filesDir, "vortex").apply { mkdirs() }.absolutePath
-        val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val dlDir = File(publicDownloads, "Vortex").apply { mkdirs() }.absolutePath
+        val appDownloads = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(app.filesDir, "downloads")
+        val dlDir = File(appDownloads, "Vortex").apply { mkdirs() }.absolutePath
 
         viewModelScope.launch(Dispatchers.IO) {
             VortexNative.init(dataDir, dlDir)
             loadConfigInternal()
+            // Migrate any legacy unwritable public-storage path in config.json to app-scoped writable storage
+            val curCfg = _config.value
+            if (curCfg != null && curCfg.downloadDir != dlDir) {
+                val f = File(curCfg.downloadDir)
+                val writable = f.exists() && f.canWrite() || runCatching { f.mkdirs() && f.canWrite() }.getOrDefault(false)
+                if (!writable) {
+                    curCfg.rawJson.put("download_dir", dlDir)
+                    VortexNative.updateConfig(curCfg.rawJson.toString())
+                    loadConfigInternal()
+                }
+            }
             while (true) {
                 val raw = VortexNative.getTasksJson(_activeFilter.value.key)
                 val (list, dl, ul) = parseTasksResponse(raw)
                 _tasks.value = list
                 _totalDownBps.value = dl
                 _totalUpBps.value = ul
+                exportCompletedToPublicDownloads(list)
                 delay(350)
+            }
+        }
+    }
+
+    private fun exportCompletedToPublicDownloads(list: List<TaskUi>) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val resolver = getApplication<Application>().contentResolver
+        for (t in list) {
+            if (t.status != "Completed" || t.id in exportedTaskIds) continue
+            exportedTaskIds.add(t.id)
+            val src = File(t.savePath)
+            if (!src.isFile || src.length() == 0L) continue
+            runCatching {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, src.name)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Vortex")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching
+                resolver.openOutputStream(uri)?.use { out ->
+                    src.inputStream().use { inp -> inp.copyTo(out) }
+                }
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
             }
         }
     }

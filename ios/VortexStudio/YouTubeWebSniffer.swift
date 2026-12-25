@@ -153,7 +153,8 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
         case "251": return ("Audio Opus (160k)", 0, 0, true, true)
         default:
             let isAudio = mime.contains("audio")
-            return (isAudio ? "Audio (\(itag))" : "MP4 (\(itag))", isAudio ? 0 : 1280, isAudio ? 0 : 720, isAudio, isAudio)
+            let lbl = isAudio ? (itag.isEmpty ? "Audio Stream" : "Audio (\(itag))") : (itag.isEmpty ? "Video Stream" : "MP4 (\(itag))")
+            return (lbl, isAudio ? 0 : 1280, isAudio ? 0 : 720, isAudio, isAudio)
         }
     }
 }

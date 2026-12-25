@@ -134,7 +134,11 @@ object YouTubeWebSniffer {
                     val clen = uri.getQueryParameter("clen")?.toLongOrNull() ?: 0L
                     val cleaned = cleanGoogleVideoUrl(raw)
                     val meta = itagTable[itag] ?: ItagMeta(
-                        label = if (mime.contains("audio")) "Audio ($itag)" else "MP4 ($itag)",
+                        label = when {
+                            mime.contains("audio") -> if (itag.isNotEmpty()) "Audio ($itag)" else "Audio Stream"
+                            itag.isNotEmpty() -> "MP4 ($itag)"
+                            else -> "Video Stream"
+                        },
                         w = if (mime.contains("audio")) 0 else 1280,
                         h = if (mime.contains("audio")) 0 else 720,
                         hasAudio = mime.contains("audio"),
