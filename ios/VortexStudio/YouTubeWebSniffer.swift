@@ -20,13 +20,6 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
 
         let js = """
         (function() {
-          try {
-            Object.defineProperty(window, 'MediaSource', { get: function() { return undefined; } });
-            Object.defineProperty(window, 'ManagedMediaSource', { get: function() { return undefined; } });
-          } catch(e) {
-            window.MediaSource = undefined;
-            window.ManagedMediaSource = undefined;
-          }
           function report(u) {
             if (typeof u === 'string' && (u.indexOf('googlevideo.com/videoplayback') !== -1 || u.indexOf('.m3u8') !== -1)) {
               try { window.webkit.messageHandlers.vortexSniff.postMessage(u); } catch(e) {}
@@ -44,8 +37,16 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
           };
           setInterval(function() {
             var v = document.querySelector('video');
-            if (v) { v.muted = true; if (v.paused) { v.play().catch(function(){}); } }
-          }, 600);
+            if (v) {
+              v.muted = true;
+              if (v.paused) {
+                v.play().catch(function(){});
+                var btn = document.querySelector('.ytp-large-play-button,.player-control-play-pause-icon,button[aria-label*="Play"]');
+                if (btn) btn.click();
+              }
+              if (v.currentSrc && v.currentSrc.indexOf('http') === 0) { report(v.currentSrc); }
+            }
+          }, 500);
         })();
         """
 
@@ -60,7 +61,6 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 2, height: 2), configuration: cfg)
         wv.alpha = 0.01
-        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         wv.navigationDelegate = self
         if let win = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
@@ -77,9 +77,9 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
             self?.finish()
         }
         self.timeoutWork = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8.5, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0, execute: timeout)
 
-        let loadStr = Self.extractVideoId(url).map { "https://www.youtube.com/watch?v=\($0)" } ?? url
+        let loadStr = Self.extractVideoId(url).map { "https://m.youtube.com/watch?v=\($0)" } ?? url
         if let target = URL(string: loadStr) {
             wv.load(URLRequest(url: target))
         } else {
@@ -105,15 +105,26 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
             return
         }
 
-        guard var comps = URLComponents(string: raw) else { return }
+        guard let comps = URLComponents(string: raw) else { return }
         let items = comps.queryItems ?? []
         let itag = items.first(where: { $0.name == "itag" })?.value ?? ""
         if itag.isEmpty { return }
         let mime = (items.first(where: { $0.name == "mime" })?.value ?? "video/mp4").components(separatedBy: ";").first ?? "video/mp4"
         let clen = UInt64(items.first(where: { $0.name == "clen" })?.value ?? "0") ?? 0
 
-        comps.queryItems = items.filter { !["range", "rn", "rbuf", "ump", "srfvp"].contains($0.name) }
-        let cleaned = comps.string ?? raw
+        let cleaned: String
+        if let qIdx = raw.firstIndex(of: "?") {
+            let base = String(raw[..<qIdx])
+            let query = String(raw[raw.index(after: qIdx)...])
+            let drop: Set<String> = ["range", "rn", "rbuf", "ump", "srfvp"]
+            let kept = query.split(separator: "&").filter { part in
+                let key = part.split(separator: "=", maxSplits: 1).first.map { String($0).lowercased() } ?? ""
+                return !part.isEmpty && !drop.contains(key)
+            }
+            cleaned = kept.isEmpty ? base : "\(base)?\(kept.joined(separator: "&"))"
+        } else {
+            cleaned = raw
+        }
         let meta = Self.metaForItag(itag, mime: mime)
 
         captured[cleaned] = [

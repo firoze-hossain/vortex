@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -16,18 +17,12 @@ import android.webkit.WebViewClient
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
 import java.lang.ref.WeakReference
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 object YouTubeWebSniffer {
-    private const val DESKTOP_UA =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
     private var activityRef: WeakReference<Activity>? = null
 
     fun registerActivity(activity: Activity) {
@@ -53,14 +48,24 @@ object YouTubeWebSniffer {
         "298" to ItagMeta("720p 60fps MP4", 1280, 720, hasAudio = false, isAudioOnly = false),
         "135" to ItagMeta("480p MP4 (Video)", 854, 480, hasAudio = false, isAudioOnly = false),
         "134" to ItagMeta("360p MP4 (Video)", 640, 360, hasAudio = false, isAudioOnly = false),
+        "133" to ItagMeta("240p MP4 (Video)", 426, 240, hasAudio = false, isAudioOnly = false),
+        "160" to ItagMeta("144p MP4 (Video)", 256, 144, hasAudio = false, isAudioOnly = false),
+        "398" to ItagMeta("720p AV1 Video", 1280, 720, hasAudio = false, isAudioOnly = false),
+        "397" to ItagMeta("480p AV1 Video", 854, 480, hasAudio = false, isAudioOnly = false),
+        "396" to ItagMeta("360p AV1 Video", 640, 360, hasAudio = false, isAudioOnly = false),
         "248" to ItagMeta("1080p WebM (HD)", 1920, 1080, hasAudio = false, isAudioOnly = false),
         "247" to ItagMeta("720p WebM (HD)", 1280, 720, hasAudio = false, isAudioOnly = false),
+        "244" to ItagMeta("480p WebM", 854, 480, hasAudio = false, isAudioOnly = false),
+        "243" to ItagMeta("360p WebM", 640, 360, hasAudio = false, isAudioOnly = false),
         "271" to ItagMeta("1440p QHD WebM", 2560, 1440, hasAudio = false, isAudioOnly = false),
         "308" to ItagMeta("1440p 60fps WebM", 2560, 1440, hasAudio = false, isAudioOnly = false),
         "313" to ItagMeta("4K 2160p WebM", 3840, 2160, hasAudio = false, isAudioOnly = false),
         "315" to ItagMeta("4K 2160p 60fps WebM", 3840, 2160, hasAudio = false, isAudioOnly = false),
         "401" to ItagMeta("4K 2160p AV1", 3840, 2160, hasAudio = false, isAudioOnly = false),
+        "139" to ItagMeta("Audio M4A (48k)", 0, 0, hasAudio = true, isAudioOnly = true),
         "140" to ItagMeta("Audio M4A (128k)", 0, 0, hasAudio = true, isAudioOnly = true),
+        "249" to ItagMeta("Audio Opus (50k)", 0, 0, hasAudio = true, isAudioOnly = true),
+        "250" to ItagMeta("Audio Opus (70k)", 0, 0, hasAudio = true, isAudioOnly = true),
         "251" to ItagMeta("Audio Opus (160k)", 0, 0, hasAudio = true, isAudioOnly = true),
     )
 
@@ -96,7 +101,7 @@ object YouTubeWebSniffer {
         val finished = AtomicBoolean(false)
         val captured = ConcurrentHashMap<String, JSONObject>()
         val targetUrl = extractVideoId(pageUrl)?.let {
-            "https://www.youtube.com/watch?v=$it"
+            "https://m.youtube.com/watch?v=$it"
         } ?: pageUrl
 
         mainHandler.post {
@@ -177,8 +182,8 @@ object YouTubeWebSniffer {
                 domStorageEnabled = true
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                userAgentString = DESKTOP_UA
             }
+            webView.webChromeClient = WebChromeClient()
 
             val jsBridge = object {
                 @JavascriptInterface
@@ -199,26 +204,6 @@ object YouTubeWebSniffer {
                     val raw = request?.url?.toString() ?: return null
                     val low = raw.lowercase()
 
-                    // Inject MediaSource=undefined into main YouTube watch HTML BEFORE base.js runs!
-                    if (request.isForMainFrame && low.contains("youtube.com/watch")) {
-                        runCatching {
-                            val conn = (URL(raw).openConnection() as HttpURLConnection).apply {
-                                setRequestProperty("User-Agent", DESKTOP_UA)
-                                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-                                connectTimeout = 5000
-                                readTimeout = 5000
-                            }
-                            val html = conn.inputStream.bufferedReader().readText()
-                            val inject = "<script>try{Object.defineProperty(window,'MediaSource',{get:function(){return undefined;}});Object.defineProperty(window,'ManagedMediaSource',{get:function(){return undefined;}});}catch(e){window.MediaSource=undefined;}</script>"
-                            val patched = if (html.contains("<head>")) {
-                                html.replaceFirst("<head>", "<head>$inject")
-                            } else {
-                                inject + html
-                            }
-                            return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(patched.toByteArray(Charsets.UTF_8)))
-                        }
-                    }
-
                     if (low.contains("googlevideo.com/videoplayback") || low.contains(".m3u8")) {
                         recordStreamUrl(raw)
                         val hasMuxedOrHls = captured.values.any { !it.optBoolean("is_audio_only") && it.optBoolean("has_audio") }
@@ -232,19 +217,19 @@ object YouTubeWebSniffer {
                 }
             }
 
-            // Periodically nudge muted playback and read direct <video src>
+            // Periodically nudge muted playback, tap play button if needed, and read direct <video src>
             val pollTask = object : Runnable {
                 override fun run() {
                     if (finished.get()) return
                     webView.evaluateJavascript(
-                        "(function(){var v=document.querySelector('video');if(v){v.muted=true;if(v.paused){v.play().catch(function(){});}if(v.currentSrc&&v.currentSrc.indexOf('http')===0){VortexSniffBridge.onVideoSrc(v.currentSrc);}}})();",
+                        "(function(){var v=document.querySelector('video');if(v){v.muted=true;if(v.paused){v.play().catch(function(){});var btn=document.querySelector('.ytp-large-play-button,.player-control-play-pause-icon,button[aria-label*=\"Play\"]');if(btn)btn.click();}if(v.currentSrc&&v.currentSrc.indexOf('http')===0){VortexSniffBridge.onVideoSrc(v.currentSrc);}}})();",
                         null,
                     )
-                    mainHandler.postDelayed(this, 600)
+                    mainHandler.postDelayed(this, 450)
                 }
             }
-            mainHandler.postDelayed(pollTask, 800)
-            mainHandler.postDelayed({ finishNow() }, 8500)
+            mainHandler.postDelayed(pollTask, 600)
+            mainHandler.postDelayed({ finishNow() }, 12000)
             webView.loadUrl(targetUrl)
 
             cont.invokeOnCancellation {

@@ -579,6 +579,7 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
                 std::cmp::Reverse(q.resolution.1),
             )
         });
+        attach_companion_audio_urls(&mut qualities, &raw_before_dedup);
     } else {
         attach_companion_audio_urls(&mut qualities, &raw_before_dedup);
     }
@@ -833,7 +834,12 @@ fn attach_companion_audio_urls(qualities: &mut [MediaStreamQuality], pool: &[Med
     };
 
     for q in qualities.iter_mut() {
-        if !q.is_audio_only && !q.is_hls && !q.has_audio && q.mime_type.contains("mp4") {
+        if !q.is_audio_only
+            && !q.is_hls
+            && !q.has_audio
+            && !q.label.contains("[PO-Token Gated]")
+            && q.mime_type.contains("mp4")
+        {
             q.audio_url = Some(aud_url.clone());
             if q.label.contains("(Video)") {
                 q.label = q.label.replace("(Video)", "(+Audio)");
