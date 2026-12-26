@@ -47,6 +47,20 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
               var entries = performance.getEntriesByType('resource');
               for (var i = 0; i < entries.length; i++) { report(entries[i].name); }
             }
+            var mp = document.getElementById('movie_player');
+            if (mp && mp.mute && mp.playVideo) {
+              try {
+                mp.mute();
+                mp.playVideo();
+                if (mp.setPlaybackQualityRange) {
+                  var qs = ['hd1080', 'hd720', 'large', 'medium'];
+                  window.__vq = (window.__vq || 0);
+                  var q = qs[window.__vq % qs.length];
+                  window.__vq++;
+                  mp.setPlaybackQualityRange(q, q);
+                }
+              } catch(e) {}
+            }
             var v = document.querySelector('video');
             if (v) {
               v.muted = true;

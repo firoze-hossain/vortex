@@ -36,7 +36,10 @@ object YouTubeWebSniffer {
     private const val MEDIA_SOURCE_DISABLE_SCRIPT =
         "<script>try{Object.defineProperty(window,'MediaSource',{get:function(){return undefined;}});Object.defineProperty(window,'ManagedMediaSource',{get:function(){return undefined;}});}catch(e){window.MediaSource=undefined;window.ManagedMediaSource=undefined;}</script>"
 
-    fun interceptWatchHtmlForDirectStreams(rawUrl: String): WebResourceResponse? {
+    private const val SABR_STRIP_SCRIPT =
+        "<script>(function(){try{var op=JSON.parse;JSON.parse=function(){var r=op.apply(this,arguments);if(r&&r.streamingData&&r.streamingData.serverAbrStreamingUrl){delete r.streamingData.serverAbrStreamingUrl;}return r;};}catch(e){}})();</script>"
+
+    fun interceptWatchHtmlForDirectStreams(rawUrl: String, disableMediaSource: Boolean = true): WebResourceResponse? {
         return runCatching {
             val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
@@ -51,13 +54,17 @@ object YouTubeWebSniffer {
                 readTimeout = 6000
             }
             if (conn.responseCode !in 200..299) return null
-            val html = conn.inputStream.bufferedReader().readText()
+            var html = conn.inputStream.bufferedReader().readText()
+            if (!disableMediaSource) {
+                html = html.replace("\"serverAbrStreamingUrl\":", "\"_vortexDisabledSabr\":")
+            }
+            val inject = if (disableMediaSource) MEDIA_SOURCE_DISABLE_SCRIPT else SABR_STRIP_SCRIPT
             val headRegex = Regex("<head[^>]*>", RegexOption.IGNORE_CASE)
             val match = headRegex.find(html)
             val patched = if (match != null) {
-                html.substring(0, match.range.last + 1) + MEDIA_SOURCE_DISABLE_SCRIPT + html.substring(match.range.last + 1)
+                html.substring(0, match.range.last + 1) + inject + html.substring(match.range.last + 1)
             } else {
-                MEDIA_SOURCE_DISABLE_SCRIPT + html
+                inject + html
             }
             WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(patched.toByteArray(Charsets.UTF_8)))
         }.getOrNull()
@@ -187,6 +194,8 @@ object YouTubeWebSniffer {
     suspend fun sniff(context: Context, pageUrl: String): String? = suspendCancellableCoroutine { cont ->
         val mainHandler = Handler(Looper.getMainLooper())
         val finished = AtomicBoolean(false)
+        val finishScheduled = AtomicBoolean(false)
+        val disableMediaSource = AtomicBoolean(false)
         val captured = ConcurrentHashMap<String, JSONObject>()
         val targetUrl = buildMobileWatchUrl(pageUrl)
 
@@ -243,9 +252,16 @@ object YouTubeWebSniffer {
                 val hasVideo = captured.values.any { !it.optBoolean("is_audio_only") }
                 val hasAudio = captured.values.any { it.optBoolean("has_audio") }
                 if (hasMuxedOrHls || (hasVideo && hasAudio)) {
-                    mainHandler.postDelayed({ finishNow() }, 700)
+                    if (finishScheduled.compareAndSet(false, true)) {
+                        // Give quality cycling a short window to also capture 1080p/720p/480p before finishing
+                        mainHandler.postDelayed({ finishNow() }, 1800)
+                    }
                 } else if (hasVideo) {
-                    mainHandler.postDelayed({ finishNow() }, 2000)
+                    mainHandler.postDelayed({
+                        if (captured.values.any { !it.optBoolean("is_audio_only") }) {
+                            finishNow()
+                        }
+                    }, 2800)
                 }
             }
 
@@ -269,7 +285,7 @@ object YouTubeWebSniffer {
                     val low = raw.lowercase()
 
                     if (request.isForMainFrame && low.contains("youtube.com/watch")) {
-                        interceptWatchHtmlForDirectStreams(raw)?.let { return it }
+                        interceptWatchHtmlForDirectStreams(raw, disableMediaSource.get())?.let { return it }
                     }
 
                     if (low.contains("googlevideo.com/videoplayback") || low.contains(".m3u8")) {
@@ -293,12 +309,12 @@ object YouTubeWebSniffer {
                 up.recycle()
             }
 
-            // Periodically nudge muted playback, tap consent/play buttons if needed, and hook fetch/XHR + <video src>
+            // Periodically nudge muted playback, cycle qualities for HD capture, and hook fetch/XHR/performance + <video src>
             val pollTask = object : Runnable {
                 override fun run() {
                     if (finished.get()) return
                     webView.evaluateJavascript(
-                        "(function(){try{if(!window.__vortexHooked){window.__vortexHooked=1;var of=window.fetch;window.fetch=function(i){try{var u=typeof i==='string'?i:(i&&i.url);if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(u);}catch(e){}return of.apply(this,arguments);};var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(u);}catch(e){}return ox.apply(this,arguments);};}if(window.performance&&performance.getEntriesByType){var entries=performance.getEntriesByType('resource');for(var i=0;i<entries.length;i++){var n=entries[i].name;if(n&&(n.indexOf('googlevideo.com/videoplayback')!==-1||n.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(n);}}var cb=document.querySelector('form[action*=\"consent\"] button,button[aria-label*=\"Accept all\"]');if(cb)cb.click();var mp=document.getElementById('movie_player');if(mp&&mp.mute&&mp.playVideo){try{mp.mute();mp.playVideo();}catch(e){}}var v=document.querySelector('video');if(v){v.muted=true;if(v.paused){v.play().catch(function(){});var btn=document.querySelector('.ytp-large-play-button,.player-control-play-pause-icon,button[aria-label*=\"Play\"]');if(btn)btn.click();}if(v.currentSrc&&v.currentSrc.indexOf('http')===0){VortexSniffBridge.onVideoSrc(v.currentSrc);}}}catch(e){}})();",
+                        "(function(){try{if(!window.__vortexHooked){window.__vortexHooked=1;var of=window.fetch;window.fetch=function(i){try{var u=typeof i==='string'?i:(i&&i.url);if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(u);}catch(e){}return of.apply(this,arguments);};var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(u);}catch(e){}return ox.apply(this,arguments);};}if(window.performance&&performance.getEntriesByType){var entries=performance.getEntriesByType('resource');for(var i=0;i<entries.length;i++){var n=entries[i].name;if(n&&(n.indexOf('googlevideo.com/videoplayback')!==-1||n.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(n);}}var cb=document.querySelector('form[action*=\"consent\"] button,button[aria-label*=\"Accept all\"]');if(cb)cb.click();var mp=document.getElementById('movie_player');if(mp&&mp.mute&&mp.playVideo){try{mp.mute();mp.playVideo();if(mp.setPlaybackQualityRange){var qs=['hd1080','hd720','large','medium'];window.__vq=(window.__vq||0);var q=qs[window.__vq%qs.length];window.__vq++;mp.setPlaybackQualityRange(q,q);}}catch(e){}}var v=document.querySelector('video');if(v){v.muted=true;if(v.paused){v.play().catch(function(){});var btn=document.querySelector('.ytp-large-play-button,.player-control-play-pause-icon,button[aria-label*=\"Play\"]');if(btn)btn.click();}if(v.currentSrc&&v.currentSrc.indexOf('http')===0){VortexSniffBridge.onVideoSrc(v.currentSrc);}}}catch(e){}})();",
                         null,
                     )
                     mainHandler.postDelayed(this, 450)
@@ -307,8 +323,14 @@ object YouTubeWebSniffer {
             mainHandler.postDelayed(pollTask, 600)
             mainHandler.postDelayed({ dispatchCenterTap() }, 2000)
             mainHandler.postDelayed({ dispatchCenterTap() }, 3500)
-            mainHandler.postDelayed({ dispatchCenterTap() }, 5500)
-            mainHandler.postDelayed({ finishNow() }, 11000)
+            mainHandler.postDelayed({
+                if (!finished.get() && captured.isEmpty()) {
+                    disableMediaSource.set(true)
+                    webView.loadUrl(targetUrl)
+                }
+            }, 6500)
+            mainHandler.postDelayed({ dispatchCenterTap() }, 8500)
+            mainHandler.postDelayed({ finishNow() }, 12500)
             webView.loadUrl(targetUrl)
 
             cont.invokeOnCancellation {
