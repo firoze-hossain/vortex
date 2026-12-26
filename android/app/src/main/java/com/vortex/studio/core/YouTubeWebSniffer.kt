@@ -21,12 +21,43 @@ import android.webkit.WebViewClient
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 object YouTubeWebSniffer {
+    const val IPHONE_UA =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+
+    private const val MEDIA_SOURCE_DISABLE_SCRIPT =
+        "<script>try{Object.defineProperty(window,'MediaSource',{get:function(){return undefined;}});Object.defineProperty(window,'ManagedMediaSource',{get:function(){return undefined;}});}catch(e){window.MediaSource=undefined;window.ManagedMediaSource=undefined;}</script>"
+
+    fun interceptWatchHtmlForDirectStreams(rawUrl: String): WebResourceResponse? {
+        return runCatching {
+            val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", IPHONE_UA)
+                setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                val cookies = runCatching { CookieManager.getInstance().getCookie(rawUrl) }.getOrNull()
+                if (!cookies.isNullOrBlank()) {
+                    setRequestProperty("Cookie", cookies)
+                }
+                connectTimeout = 6000
+                readTimeout = 6000
+            }
+            if (conn.responseCode !in 200..299) return null
+            val html = conn.inputStream.bufferedReader().readText()
+            val headRegex = Regex("<head[^>]*>", RegexOption.IGNORE_CASE)
+            val patched = headRegex.replaceFirst(html) { m -> "${m.value}$MEDIA_SOURCE_DISABLE_SCRIPT" }
+            WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(patched.toByteArray(Charsets.UTF_8)))
+        }.getOrNull()
+    }
+
     private var activityRef: WeakReference<Activity>? = null
 
     fun registerActivity(activity: Activity) {
@@ -198,6 +229,7 @@ object YouTubeWebSniffer {
                 domStorageEnabled = true
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                userAgentString = IPHONE_UA
             }
             webView.webChromeClient = WebChromeClient()
 
@@ -230,6 +262,10 @@ object YouTubeWebSniffer {
                 ): WebResourceResponse? {
                     val raw = request?.url?.toString() ?: return null
                     val low = raw.lowercase()
+
+                    if (request.isForMainFrame && low.contains("youtube.com/watch")) {
+                        interceptWatchHtmlForDirectStreams(raw)?.let { return it }
+                    }
 
                     if (low.contains("googlevideo.com/videoplayback") || low.contains(".m3u8")) {
                         recordStreamUrl(raw)

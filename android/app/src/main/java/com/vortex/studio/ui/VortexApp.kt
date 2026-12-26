@@ -741,6 +741,7 @@ private fun AddUrlDialog(
                                 settings.domStorageEnabled = true
                                 settings.mediaPlaybackRequiresUserGesture = false
                                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                settings.userAgentString = YouTubeWebSniffer.IPHONE_UA
                                 runCatching {
                                     CookieManager.getInstance().setAcceptCookie(true)
                                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -761,6 +762,9 @@ private fun AddUrlDialog(
                                         request: WebResourceRequest?,
                                     ): WebResourceResponse? {
                                         val raw = request?.url?.toString() ?: return null
+                                        if (request.isForMainFrame && raw.contains("youtube.com/watch", ignoreCase = true)) {
+                                            YouTubeWebSniffer.interceptWatchHtmlForDirectStreams(raw)?.let { return it }
+                                        }
                                         if (raw.contains("googlevideo.com/videoplayback", ignoreCase = true) || raw.contains(".m3u8", ignoreCase = true)) {
                                             post { recordAndCheck(raw, selfWv) }
                                         }

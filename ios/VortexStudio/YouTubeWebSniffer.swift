@@ -20,6 +20,13 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
 
         let js = """
         (function() {
+          try {
+            Object.defineProperty(window, 'MediaSource', { get: function() { return undefined; } });
+            Object.defineProperty(window, 'ManagedMediaSource', { get: function() { return undefined; } });
+          } catch(e) {
+            window.MediaSource = undefined;
+            window.ManagedMediaSource = undefined;
+          }
           function report(u) {
             if (typeof u === 'string' && (u.indexOf('googlevideo.com/videoplayback') !== -1 || u.indexOf('.m3u8') !== -1)) {
               try { window.webkit.messageHandlers.vortexSniff.postMessage(u); } catch(e) {}
@@ -36,6 +43,10 @@ final class YouTubeWebSniffer: NSObject, WKScriptMessageHandler, WKNavigationDel
             return origOpen.apply(this, arguments);
           };
           setInterval(function() {
+            if (window.performance && performance.getEntriesByType) {
+              var entries = performance.getEntriesByType('resource');
+              for (var i = 0; i < entries.length; i++) { report(entries[i].name); }
+            }
             var v = document.querySelector('video');
             if (v) {
               v.muted = true;
