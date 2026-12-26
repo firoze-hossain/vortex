@@ -338,7 +338,7 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
     let mut qualities = Vec::new();
     let mut last_err = None;
 
-    std::thread::scope(|s| {
+    let fallback_visitor_data = std::thread::scope(|s| {
         let oembed_handle = s.spawn(|| get_text(&oembed_url, None));
         let innertube_handles: Vec<_> = video_id
             .as_ref()
@@ -506,10 +506,21 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
             }
         }
 
+        let mut fallback_visitor_data: Option<String> = None;
         for h in innertube_handles {
             match h.join() {
                 Ok(Ok(resp_str)) => {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp_str) {
+                        if fallback_visitor_data.is_none() {
+                            if let Some(vd) = val
+                                .get("responseContext")
+                                .and_then(|rc| rc.get("visitorData"))
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                fallback_visitor_data = Some(vd.to_string());
+                            }
+                        }
                         extract_youtube_player_json(
                             &val,
                             &mut title,
@@ -523,6 +534,7 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
                 Err(_) => {}
             }
         }
+        fallback_visitor_data
     });
 
     // 2B. Merge any live browser-authenticated HD/4K streams captured by Chrome/Brave/Edge/Firefox
@@ -560,7 +572,10 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
     }
 
     if cfg!(any(target_os = "android", target_os = "ios")) {
-        let vision = video_id.as_deref().map(fetch_visionos_qualities).unwrap_or_default();
+        let vision = video_id
+            .as_deref()
+            .map(|vid| fetch_visionos_qualities(vid, fallback_visitor_data.as_deref()))
+            .unwrap_or_default();
         if !vision.is_empty() {
             // keep muxed 360p and browser-captured streams; drop token-gated adaptive/HLS entries
             qualities.retain(|q| {
@@ -575,11 +590,17 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
     let raw_before_dedup = qualities.clone();
     qualities = finalize_youtube_qualities(qualities);
 
-    // Quick tail-byte verification on standalone Innertube adaptive streams (ignore HLS & [Browser Auth])
+    // Quick tail-byte verification on standalone Innertube adaptive streams (ignore HLS, [Browser Auth], and pre-verified VISIONOS)
     let mut adaptive_gated = false;
     if let Some(sample_adapt) = qualities
         .iter()
-        .find(|q| !q.is_hls && !q.has_audio && !q.label.contains("[Browser Auth]") && q.estimated_size_bytes > 2_000_000)
+        .find(|q| {
+            !q.is_hls
+                && !q.has_audio
+                && !q.label.contains("[Browser Auth]")
+                && !q.url.contains("c=VISIONOS")
+                && q.estimated_size_bytes > 2_000_000
+        })
     {
         if !check_tail_byte_accessible(&sample_adapt.url, sample_adapt.estimated_size_bytes) {
             adaptive_gated = true;
@@ -897,15 +918,21 @@ fn check_tail_byte_accessible(url: &str, total_len: u64) -> bool {
     let ua = crate::network::http::user_agent_for_url(url);
     let start = total_len - 64;
     let end = total_len - 1;
-    match minreq::get(url)
-        .with_header("User-Agent", ua)
-        .with_header("Range", format!("bytes={}-{}", start, end))
-        .with_timeout(4)
-        .send_lazy()
-    {
-        Ok(resp) => (200..300).contains(&resp.status_code),
-        Err(_) => false,
+    for attempt in 0..3 {
+        match minreq::get(url)
+            .with_header("User-Agent", ua)
+            .with_header("Range", format!("bytes={}-{}", start, end))
+            .with_timeout(5)
+            .send_lazy()
+        {
+            Ok(resp) => return (200..300).contains(&resp.status_code),
+            Err(_) if attempt < 2 => {
+                std::thread::sleep(std::time::Duration::from_millis(250 * (attempt as u64 + 1)));
+            }
+            Err(_) => return false,
+        }
     }
+    false
 }
 
 fn is_supported_baseline_thumb(bytes: &[u8]) -> bool {
@@ -1401,17 +1428,34 @@ fn html_unescape(s: &str) -> String {
 
 fn extract_visitor_data_from_watch(video_id: &str) -> Option<String> {
     let watch_url = format!("https://www.youtube.com/watch?v={}", video_id);
-    let html = get_text(&watch_url, Some("https://www.youtube.com/")).ok()?;
-    let pat = "\"visitorData\":\"";
-    let idx = html.find(pat)?;
-    let rest = &html[idx + pat.len()..];
-    let end = rest.find('"')?;
-    let vd = &rest[..end];
-    if vd.is_empty() {
-        None
-    } else {
-        Some(vd.to_string())
+    let resp = minreq::get(&watch_url)
+        .with_header("User-Agent", VISIONOS_USER_AGENT)
+        .with_header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .with_header("Accept-Language", "en-US,en;q=0.9")
+        .with_timeout(10)
+        .send()
+        .ok()?;
+    if resp.status_code < 200 || resp.status_code >= 400 {
+        return None;
     }
+    let html = resp.as_str().ok()?;
+    for key in ["\"visitorData\"", "\"VISITOR_DATA\""] {
+        if let Some(idx) = html.find(key) {
+            let after_key = html[idx + key.len()..].trim_start();
+            if let Some(after_colon) = after_key.strip_prefix(':') {
+                let after_ws = after_colon.trim_start();
+                if let Some(after_quote) = after_ws.strip_prefix('"') {
+                    if let Some(end) = after_quote.find('"') {
+                        let vd = &after_quote[..end];
+                        if !vd.is_empty() {
+                            return Some(vd.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn check_visionos_range_accessible(url: &str, total_len: u64) -> bool {
@@ -1422,15 +1466,21 @@ fn check_visionos_range_accessible(url: &str, total_len: u64) -> bool {
     } else {
         (0, 63)
     };
-    match minreq::get(url)
-        .with_header("User-Agent", VISIONOS_USER_AGENT)
-        .with_header("Range", format!("bytes={}-{}", start, end))
-        .with_timeout(5)
-        .send_lazy()
-    {
-        Ok(resp) => (200..300).contains(&resp.status_code),
-        Err(_) => false,
+    for attempt in 0..3 {
+        match minreq::get(url)
+            .with_header("User-Agent", VISIONOS_USER_AGENT)
+            .with_header("Range", format!("bytes={}-{}", start, end))
+            .with_timeout(5)
+            .send_lazy()
+        {
+            Ok(resp) => return (200..300).contains(&resp.status_code),
+            Err(_) if attempt < 2 => {
+                std::thread::sleep(std::time::Duration::from_millis(250 * (attempt as u64 + 1)));
+            }
+            Err(_) => return false,
+        }
     }
+    false
 }
 
 fn parse_visionos_adaptive_formats(val: &serde_json::Value) -> Vec<MediaStreamQuality> {
@@ -1558,44 +1608,44 @@ fn post_visionos_player(video_id: &str, visitor_data: &str) -> Option<serde_json
     serde_json::from_str::<serde_json::Value>(&resp_str).ok()
 }
 
-fn fetch_visionos_qualities(video_id: &str) -> Vec<MediaStreamQuality> {
-    let mut visitor_data = extract_visitor_data_from_watch(video_id).unwrap_or_default();
+fn fetch_visionos_qualities(video_id: &str, fallback_visitor_data: Option<&str>) -> Vec<MediaStreamQuality> {
+    let mut visitor_data = extract_visitor_data_from_watch(video_id)
+        .or_else(|| fallback_visitor_data.map(|s| s.to_string()))
+        .unwrap_or_default();
 
     for attempt in 0..2 {
-        let Some(val) = post_visionos_player(video_id, &visitor_data) else {
-            return Vec::new();
-        };
-        if visitor_data.is_empty() {
-            if let Some(resp_vd) = val
-                .get("responseContext")
-                .and_then(|rc| rc.get("visitorData"))
-                .and_then(|v| v.as_str())
-            {
-                visitor_data = resp_vd.to_string();
+        let val_opt = post_visionos_player(video_id, &visitor_data);
+        if let Some(val) = val_opt {
+            if visitor_data.is_empty() {
+                if let Some(resp_vd) = val
+                    .get("responseContext")
+                    .and_then(|rc| rc.get("visitorData"))
+                    .and_then(|v| v.as_str())
+                {
+                    visitor_data = resp_vd.to_string();
+                }
             }
-        }
 
-        let qualities = parse_visionos_adaptive_formats(&val);
-        let Some(sample_video) = qualities
-            .iter()
-            .find(|q| !q.is_audio_only)
-        else {
-            return Vec::new();
-        };
+            let qualities = parse_visionos_adaptive_formats(&val);
+            if let Some(sample_video) = qualities.iter().find(|q| !q.is_audio_only) {
+                if check_visionos_range_accessible(&sample_video.url, sample_video.estimated_size_bytes) {
+                    return qualities;
+                }
+            }
 
-        if check_visionos_range_accessible(&sample_video.url, sample_video.estimated_size_bytes) {
-            return qualities;
-        }
-
-        if attempt == 0 {
-            visitor_data = extract_visitor_data_from_watch(video_id)
-                .or_else(|| {
-                    val.get("responseContext")
-                        .and_then(|rc| rc.get("visitorData"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_default();
+            if attempt == 0 {
+                visitor_data = extract_visitor_data_from_watch(video_id)
+                    .or_else(|| {
+                        val.get("responseContext")
+                            .and_then(|rc| rc.get("visitorData"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .or_else(|| fallback_visitor_data.map(|s| s.to_string()))
+                    .unwrap_or_default();
+            }
+        } else if attempt == 0 {
+            visitor_data = fallback_visitor_data.unwrap_or_default().to_string();
         }
     }
 
