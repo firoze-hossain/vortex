@@ -1,5 +1,12 @@
 package com.vortex.studio.ui
 
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,8 +33,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.vortex.studio.BuildConfig
 import com.vortex.studio.core.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 private val BgDark = Color(0xFF0B1120)
 private val SurfaceDark = Color(0xFF111827)
@@ -531,6 +542,7 @@ private fun AddUrlDialog(
     var threads by remember { mutableStateOf(defaultThreads.toFloat()) }
     val previewState by vm.previewState.collectAsState()
     var selectedQualityIdx by remember { mutableStateOf(0) }
+    var showBrowserUnlock by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -597,6 +609,14 @@ private fun AddUrlDialog(
                         }
                         val unlocked = prev.qualities.filter { !it.label.contains("[PO-Token Gated]") }
                         val displayQualities = if (unlocked.isNotEmpty()) unlocked else prev.qualities
+                        if (unlocked.isEmpty() && (url.contains("youtube.com") || url.contains("youtu.be"))) {
+                            OutlinedButton(
+                                onClick = { showBrowserUnlock = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Unlock in Browser (Tap Play)", fontSize = 12.sp)
+                            }
+                        }
                         displayQualities.forEachIndexed { idx, q ->
                             val isGated = q.label.contains("[PO-Token Gated]")
                             Row(
@@ -665,6 +685,88 @@ private fun AddUrlDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+
+    if (showBrowserUnlock) {
+        val captured = remember(url) { ConcurrentHashMap<String, JSONObject>() }
+        var delivered by remember(url) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showBrowserUnlock = false },
+            containerColor = SurfaceDark,
+            title = { Text("Tap Play to Unlock Streams", fontSize = 15.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Tap Play on the video below. Vortex will capture the unlocked resolutions automatically.",
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8),
+                    )
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(260.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.mediaPlaybackRequiresUserGesture = false
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                runCatching {
+                                    CookieManager.getInstance().setAcceptCookie(true)
+                                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                }
+                                webChromeClient = WebChromeClient()
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): WebResourceResponse? {
+                                        val raw = request?.url?.toString() ?: return null
+                                        val parsed = YouTubeWebSniffer.parseStreamJson(raw)
+                                        if (parsed != null) {
+                                            captured[parsed.first] = parsed.second
+                                            val hasMuxedOrHls = captured.values.any { !it.optBoolean("is_audio_only") && it.optBoolean("has_audio") }
+                                            val hasVideoAndAudio = captured.values.any { !it.optBoolean("is_audio_only") } &&
+                                                captured.values.any { it.optBoolean("has_audio") }
+                                            if ((hasMuxedOrHls || hasVideoAndAudio) && !delivered) {
+                                                delivered = true
+                                                val arr = JSONArray()
+                                                captured.values.forEach { arr.put(it) }
+                                                postDelayed({
+                                                    vm.applySniffedStreams(url, arr.toString())
+                                                    showBrowserUnlock = false
+                                                }, 600)
+                                            }
+                                        }
+                                        return null
+                                    }
+                                }
+                                loadUrl(YouTubeWebSniffer.buildMobileWatchUrl(url))
+                            }
+                        },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (captured.isNotEmpty() && !delivered) {
+                            delivered = true
+                            val arr = JSONArray()
+                            captured.values.forEach { arr.put(it) }
+                            vm.applySniffedStreams(url, arr.toString())
+                        }
+                        showBrowserUnlock = false
+                    },
+                ) {
+                    Text("Done")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBrowserUnlock = false }) { Text("Close") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -714,6 +816,88 @@ private fun AddTorrentDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+
+    if (showBrowserUnlock) {
+        val captured = remember(url) { ConcurrentHashMap<String, JSONObject>() }
+        var delivered by remember(url) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showBrowserUnlock = false },
+            containerColor = SurfaceDark,
+            title = { Text("Tap Play to Unlock Streams", fontSize = 15.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Tap Play on the video below. Vortex will capture the unlocked resolutions automatically.",
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8),
+                    )
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(260.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.mediaPlaybackRequiresUserGesture = false
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                runCatching {
+                                    CookieManager.getInstance().setAcceptCookie(true)
+                                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                }
+                                webChromeClient = WebChromeClient()
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): WebResourceResponse? {
+                                        val raw = request?.url?.toString() ?: return null
+                                        val parsed = YouTubeWebSniffer.parseStreamJson(raw)
+                                        if (parsed != null) {
+                                            captured[parsed.first] = parsed.second
+                                            val hasMuxedOrHls = captured.values.any { !it.optBoolean("is_audio_only") && it.optBoolean("has_audio") }
+                                            val hasVideoAndAudio = captured.values.any { !it.optBoolean("is_audio_only") } &&
+                                                captured.values.any { it.optBoolean("has_audio") }
+                                            if ((hasMuxedOrHls || hasVideoAndAudio) && !delivered) {
+                                                delivered = true
+                                                val arr = JSONArray()
+                                                captured.values.forEach { arr.put(it) }
+                                                postDelayed({
+                                                    vm.applySniffedStreams(url, arr.toString())
+                                                    showBrowserUnlock = false
+                                                }, 600)
+                                            }
+                                        }
+                                        return null
+                                    }
+                                }
+                                loadUrl(YouTubeWebSniffer.buildMobileWatchUrl(url))
+                            }
+                        },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (captured.isNotEmpty() && !delivered) {
+                            delivered = true
+                            val arr = JSONArray()
+                            captured.values.forEach { arr.put(it) }
+                            vm.applySniffedStreams(url, arr.toString())
+                        }
+                        showBrowserUnlock = false
+                    },
+                ) {
+                    Text("Done")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBrowserUnlock = false }) { Text("Close") }
+            },
+        )
+    }
 }
 
 @Composable

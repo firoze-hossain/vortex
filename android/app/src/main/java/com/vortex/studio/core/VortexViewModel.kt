@@ -166,6 +166,20 @@ class VortexViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun applySniffedStreams(url: String, sniffedJson: String) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty() || sniffedJson.isBlank()) return
+        _previewState.value = PreviewLoadState.Loading
+        viewModelScope.launch(Dispatchers.IO) {
+            VortexNative.reportSniffedStreams(trimmed, sniffedJson)
+            val refreshed = parsePreviewResponse(VortexNative.previewUrl(trimmed))
+            refreshed.fold(
+                onSuccess = { _previewState.value = PreviewLoadState.Ready(it) },
+                onFailure = { _previewState.value = PreviewLoadState.Error(it.message ?: "Preview failed") },
+            )
+        }
+    }
+
     fun startStream(
         url: String,
         filename: String,
