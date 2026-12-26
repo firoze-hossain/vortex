@@ -332,15 +332,86 @@ pub fn filename_from_url(url: &str) -> String {
     }
 }
 
+fn decode_html_entities_basic(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after[1..].find(';').filter(|&i| i <= 10) {
+            let entity = &after[1..1 + semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[2 + semi..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[amp + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn sanitize_filename(name: &str) -> String {
-    name.chars()
+    let decoded = decode_html_entities_basic(name);
+    let cleaned: String = decoded
+        .chars()
         .map(|c| match c {
             '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            '\r' | '\n' | '\t' => ' ',
+            _ if c.is_control() => ' ',
             _ => c,
         })
         .collect::<String>()
-        .trim()
-        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let max_bytes = 120usize;
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+
+    // Preserve extension if present (e.g., ".mp4")
+    if let Some(dot_idx) = cleaned.rfind('.') {
+        let ext = &cleaned[dot_idx..];
+        if ext.len() <= 10 && ext.len() > 1 && !ext.contains(' ') {
+            let stem_budget = max_bytes.saturating_sub(ext.len());
+            let mut end = 0;
+            for (idx, ch) in cleaned[..dot_idx].char_indices() {
+                if idx + ch.len_utf8() > stem_budget {
+                    break;
+                }
+                end = idx + ch.len_utf8();
+            }
+            let stem = cleaned[..end].trim_end();
+            return format!("{}{}", stem, ext);
+        }
+    }
+
+    let mut end = 0;
+    for (idx, ch) in cleaned.char_indices() {
+        if idx + ch.len_utf8() > max_bytes {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    cleaned[..end].trim_end().to_string()
 }
 
 #[cfg(test)]
@@ -359,5 +430,10 @@ mod tests {
             filename_from_url("https://cdn.example.com/media/clip.mp4?token=abc"),
             "clip.mp4"
         );
+        let long_fb = format!("542K views &#xb7; {} #comedy.mp4", "a".repeat(250));
+        let sanitized = sanitize_filename(&long_fb);
+        assert!(sanitized.len() <= 120);
+        assert!(sanitized.ends_with(".mp4"));
+        assert!(sanitized.contains('·'));
     }
 }
