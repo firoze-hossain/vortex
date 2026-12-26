@@ -53,7 +53,12 @@ object YouTubeWebSniffer {
             if (conn.responseCode !in 200..299) return null
             val html = conn.inputStream.bufferedReader().readText()
             val headRegex = Regex("<head[^>]*>", RegexOption.IGNORE_CASE)
-            val patched = headRegex.replaceFirst(html) { m -> "${m.value}$MEDIA_SOURCE_DISABLE_SCRIPT" }
+            val match = headRegex.find(html)
+            val patched = if (match != null) {
+                html.substring(0, match.range.last + 1) + MEDIA_SOURCE_DISABLE_SCRIPT + html.substring(match.range.last + 1)
+            } else {
+                MEDIA_SOURCE_DISABLE_SCRIPT + html
+            }
             WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(patched.toByteArray(Charsets.UTF_8)))
         }.getOrNull()
     }
