@@ -6,8 +6,14 @@ use std::io::Read;
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+pub const VISIONOS_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
 pub fn user_agent_for_url(url: &str) -> &'static str {
     if url.contains("googlevideo.com") {
+        if url.contains("c=VISIONOS") {
+            return VISIONOS_USER_AGENT;
+        }
         if url.contains("c=ANDROID_VR") {
             return "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
         }
@@ -21,9 +27,13 @@ pub fn user_agent_for_url(url: &str) -> &'static str {
     DEFAULT_USER_AGENT
 }
 
+fn is_non_browser_yt_client(url: &str) -> bool {
+    url.contains("googlevideo.com")
+        && (url.contains("c=ANDROID") || url.contains("c=IOS") || url.contains("c=VISIONOS"))
+}
+
 fn should_send_referer(url: &str) -> bool {
-    !(url.contains("googlevideo.com")
-        && (url.contains("c=ANDROID") || url.contains("c=IOS")))
+    !is_non_browser_yt_client(url)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,9 +52,7 @@ pub struct ProbeResult {
 pub fn probe_url(url: &str, referer: Option<&str>) -> Result<ProbeResult, String> {
     let ua = user_agent_for_url(url);
     let send_ref = should_send_referer(url);
-    let is_browser_yt = url.contains("googlevideo.com")
-        && !url.contains("c=ANDROID")
-        && !url.contains("c=IOS");
+    let is_browser_yt = url.contains("googlevideo.com") && !is_non_browser_yt_client(url);
     let mut req = minreq::head(url)
         .with_header("User-Agent", ua)
         .with_timeout(8);
@@ -257,9 +265,7 @@ pub fn open_range_stream(
     referer: Option<&str>,
 ) -> Result<minreq::ResponseLazy, String> {
     let ua = user_agent_for_url(url);
-    let is_browser_yt = url.contains("googlevideo.com")
-        && !url.contains("c=ANDROID")
-        && !url.contains("c=IOS");
+    let is_browser_yt = url.contains("googlevideo.com") && !is_non_browser_yt_client(url);
     let mut req = minreq::get(url)
         .with_header("User-Agent", ua)
         .with_timeout(120);

@@ -14,7 +14,9 @@ use crate::media::hls::HlsPlaylist;
 use crate::media::sniffer::{
     extract_domain, extract_filename, extract_youtube_id, is_youtube_url, MediaStreamQuality,
 };
-use crate::network::http::{get_bytes, get_text, post_json, probe_url, sanitize_filename};
+use crate::network::http::{
+    get_bytes, get_text, post_json, probe_url, sanitize_filename, VISIONOS_USER_AGENT,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreviewKind {
@@ -554,6 +556,18 @@ fn fetch_youtube_preview(url: &str, domain: &str) -> Result<MediaPreview, String
                     title = og_title;
                 }
             }
+        }
+    }
+
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        let vision = video_id.as_deref().map(fetch_visionos_qualities).unwrap_or_default();
+        if !vision.is_empty() {
+            // keep muxed 360p and browser-captured streams; drop token-gated adaptive/HLS entries
+            qualities.retain(|q| {
+                q.label.contains("[Browser Auth]")
+                    || (q.has_audio && !q.is_audio_only && !q.is_hls && !q.url.contains("c=ANDROID_VR"))
+            });
+            qualities.extend(vision);
         }
     }
 
@@ -1385,6 +1399,209 @@ fn html_unescape(s: &str) -> String {
         .replace("&gt;", ">")
 }
 
+fn extract_visitor_data_from_watch(video_id: &str) -> Option<String> {
+    let watch_url = format!("https://www.youtube.com/watch?v={}", video_id);
+    let html = get_text(&watch_url, Some("https://www.youtube.com/")).ok()?;
+    let pat = "\"visitorData\":\"";
+    let idx = html.find(pat)?;
+    let rest = &html[idx + pat.len()..];
+    let end = rest.find('"')?;
+    let vd = &rest[..end];
+    if vd.is_empty() {
+        None
+    } else {
+        Some(vd.to_string())
+    }
+}
+
+fn check_visionos_range_accessible(url: &str, total_len: u64) -> bool {
+    let (start, end) = if total_len > 2_097_216 {
+        (2_097_152, 2_097_215)
+    } else if total_len >= 64 {
+        (total_len - 64, total_len - 1)
+    } else {
+        (0, 63)
+    };
+    match minreq::get(url)
+        .with_header("User-Agent", VISIONOS_USER_AGENT)
+        .with_header("Range", format!("bytes={}-{}", start, end))
+        .with_timeout(5)
+        .send_lazy()
+    {
+        Ok(resp) => (200..300).contains(&resp.status_code),
+        Err(_) => false,
+    }
+}
+
+fn parse_visionos_adaptive_formats(val: &serde_json::Value) -> Vec<MediaStreamQuality> {
+    let Some(arr) = val
+        .get("streamingData")
+        .and_then(|sd| sd.get("adaptiveFormats"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let avc1_heights: HashSet<u32> = arr
+        .iter()
+        .filter_map(|fmt| {
+            let mime = fmt.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+            let lower = mime.to_ascii_lowercase();
+            if lower.starts_with("video/mp4") && lower.contains("avc1") {
+                fmt.get("height").and_then(|v| v.as_u64()).map(|h| h as u32)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut filtered = Vec::new();
+    for fmt in arr {
+        let Some(url) = fmt.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if url.is_empty() {
+            continue;
+        }
+        let mime = fmt.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+        let lower = mime.to_ascii_lowercase();
+
+        if lower.starts_with("video/mp4") {
+            let is_av1 = lower.contains("av01");
+            let is_avc1 = lower.contains("avc1");
+            if !is_av1 && !is_avc1 && lower.contains("codecs=") {
+                continue;
+            }
+            let h = fmt.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if is_av1 && avc1_heights.contains(&h) {
+                continue;
+            }
+            let mut item = fmt.clone();
+            if is_av1 {
+                let base_q = fmt
+                    .get("qualityLabel")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("{}p", h));
+                if !base_q.contains("AV1") {
+                    item["qualityLabel"] = serde_json::Value::String(format!("{} AV1", base_q));
+                }
+            }
+            filtered.push(item);
+        } else if lower.starts_with("audio/mp4") {
+            if fmt.get("isDrc").and_then(|v| v.as_bool()) == Some(true) {
+                continue;
+            }
+            if fmt
+                .get("audioTrack")
+                .and_then(|t| t.get("audioIsDefault"))
+                .and_then(|v| v.as_bool())
+                == Some(false)
+            {
+                continue;
+            }
+            filtered.push(fmt.clone());
+        }
+    }
+
+    let synthetic = serde_json::json!({
+        "streamingData": {
+            "adaptiveFormats": filtered
+        }
+    });
+    let mut title = String::new();
+    let mut author = None;
+    let mut dur = None;
+    let mut qualities = Vec::new();
+    extract_youtube_player_json(&synthetic, &mut title, &mut author, &mut dur, &mut qualities);
+    qualities
+}
+
+fn post_visionos_player(video_id: &str, visitor_data: &str) -> Option<serde_json::Value> {
+    let body = serde_json::json!({
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "context": {
+            "client": {
+                "clientName": "VISIONOS",
+                "clientVersion": "1.02",
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice17,1",
+                "osName": "visionOS",
+                "osVersion": "26.5.23O471",
+                "userAgent": VISIONOS_USER_AGENT,
+                "hl": "en",
+                "gl": "US",
+                "visitorData": visitor_data
+            }
+        }
+    })
+    .to_string();
+
+    let mut headers = vec![
+        ("Origin", "https://www.youtube.com"),
+        ("X-YouTube-Client-Name", "101"),
+        ("X-YouTube-Client-Version", "1.02"),
+    ];
+    if !visitor_data.is_empty() {
+        headers.push(("X-Goog-Visitor-Id", visitor_data));
+    }
+
+    let resp_str = post_json(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        &body,
+        Some(VISIONOS_USER_AGENT),
+        &headers,
+    )
+    .ok()?;
+    serde_json::from_str::<serde_json::Value>(&resp_str).ok()
+}
+
+fn fetch_visionos_qualities(video_id: &str) -> Vec<MediaStreamQuality> {
+    let mut visitor_data = extract_visitor_data_from_watch(video_id).unwrap_or_default();
+
+    for attempt in 0..2 {
+        let Some(val) = post_visionos_player(video_id, &visitor_data) else {
+            return Vec::new();
+        };
+        if visitor_data.is_empty() {
+            if let Some(resp_vd) = val
+                .get("responseContext")
+                .and_then(|rc| rc.get("visitorData"))
+                .and_then(|v| v.as_str())
+            {
+                visitor_data = resp_vd.to_string();
+            }
+        }
+
+        let qualities = parse_visionos_adaptive_formats(&val);
+        let Some(sample_video) = qualities
+            .iter()
+            .find(|q| !q.is_audio_only)
+        else {
+            return Vec::new();
+        };
+
+        if check_visionos_range_accessible(&sample_video.url, sample_video.estimated_size_bytes) {
+            return qualities;
+        }
+
+        if attempt == 0 {
+            visitor_data = extract_visitor_data_from_watch(video_id)
+                .or_else(|| {
+                    val.get("responseContext")
+                        .and_then(|rc| rc.get("visitorData"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+        }
+    }
+
+    Vec::new()
+}
+
 fn url_encode_simple(s: &str) -> String {
     let mut out = String::new();
     for &b in s.as_bytes() {
@@ -1473,5 +1690,95 @@ mod tests {
         assert_eq!(final_q[0].resolution.1, 360); // muxed first
         assert_eq!(final_q[1].resolution.1, 1080); // adaptive video
         assert!(final_q[2].is_audio_only);
+    }
+
+    #[test]
+    fn test_visionos_adaptive_format_filtering_and_companion_audio() {
+        let sample = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=248&c=VISIONOS",
+                        "mimeType": "video/webm; codecs=\"vp9\"",
+                        "width": 1920,
+                        "height": 1080,
+                        "bitrate": 2500000,
+                        "contentLength": "50000000",
+                        "qualityLabel": "1080p"
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=137&c=VISIONOS",
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "width": 1920,
+                        "height": 1080,
+                        "bitrate": 3200000,
+                        "contentLength": "60000000",
+                        "qualityLabel": "1080p"
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=399&c=VISIONOS",
+                        "mimeType": "video/mp4; codecs=\"av01.0.08M.08\"",
+                        "width": 1920,
+                        "height": 1080,
+                        "bitrate": 2100000,
+                        "contentLength": "40000000",
+                        "qualityLabel": "1080p"
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=401&c=VISIONOS",
+                        "mimeType": "video/mp4; codecs=\"av01.0.12M.08\"",
+                        "width": 3840,
+                        "height": 2160,
+                        "bitrate": 12000000,
+                        "contentLength": "200000000",
+                        "qualityLabel": "2160p"
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140-drc&c=VISIONOS",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "contentLength": "3000000",
+                        "isDrc": true
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140-dub&c=VISIONOS",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "contentLength": "3000000",
+                        "audioTrack": { "audioIsDefault": false }
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140&c=VISIONOS",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "contentLength": "3000000",
+                        "audioTrack": { "audioIsDefault": true }
+                    }
+                ]
+            }
+        });
+
+        let raw = parse_visionos_adaptive_formats(&sample);
+        let pool = raw.clone();
+        let mut final_q = finalize_youtube_qualities(raw);
+        attach_companion_audio_urls(&mut final_q, &pool);
+
+        // WebM (248) dropped, av01 at 1080p (399) dropped in favor of avc1 (137), DRC and dubbed audio skipped
+        assert!(!final_q.iter().any(|q| q.url.contains("itag=248")));
+        assert!(!final_q.iter().any(|q| q.url.contains("itag=399")));
+        assert!(!final_q.iter().any(|q| q.url.contains("140-drc")));
+        assert!(!final_q.iter().any(|q| q.url.contains("140-dub")));
+
+        let q2160 = final_q.iter().find(|q| q.resolution.1 == 2160).unwrap();
+        assert!(q2160.label.contains("AV1"));
+        assert_eq!(q2160.audio_url.as_deref(), Some("https://rr1.googlevideo.com/videoplayback?itag=140&c=VISIONOS"));
+
+        let q1080 = final_q.iter().find(|q| q.resolution.1 == 1080).unwrap();
+        assert!(q1080.url.contains("itag=137"));
+        assert_eq!(q1080.audio_url.as_deref(), Some("https://rr1.googlevideo.com/videoplayback?itag=140&c=VISIONOS"));
+
+        for q in final_q.iter().filter(|q| !q.is_audio_only) {
+            assert!(q.audio_url.is_some());
+        }
     }
 }

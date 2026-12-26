@@ -425,21 +425,32 @@ fn run_http_download(shared: Arc<SharedStream>, requested_threads: usize) {
         if all_done {
             if let Some(ref aud_url) = shared.audio_url {
                 let aud_path = PathBuf::from(format!("{}.vortexaudio", shared.save_path.display()));
-                let aud_ok = download_companion_audio(aud_url, shared.referer.as_deref(), &aud_path);
-                if aud_ok.is_ok()
-                    && crate::media::mp4_mux::mux_video_and_audio(
-                        &shared.part_path,
-                        &aud_path,
-                        &shared.save_path,
-                    )
-                    .is_ok()
-                {
-                    let _ = fs::remove_file(&shared.part_path);
-                    let _ = fs::remove_file(&aud_path);
-                    shared.completed.store(true, Ordering::Relaxed);
-                    return;
+                match download_companion_audio(aud_url, shared.referer.as_deref(), &aud_path) {
+                    Ok(()) => {
+                        match crate::media::mp4_mux::mux_video_and_audio(
+                            &shared.part_path,
+                            &aud_path,
+                            &shared.save_path,
+                        ) {
+                            Ok(()) => {
+                                let _ = fs::remove_file(&shared.part_path);
+                                let _ = fs::remove_file(&aud_path);
+                                shared.completed.store(true, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                let _ = fs::remove_file(&aud_path);
+                                *shared.failed.lock().unwrap() =
+                                    Some(format!("Audio/video muxing failed: {}", e));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&aud_path);
+                        *shared.failed.lock().unwrap() =
+                            Some(format!("Companion audio download failed: {}", e));
+                    }
                 }
-                let _ = fs::remove_file(&aud_path);
+                return;
             }
 
             if let Err(e) = fs::rename(&shared.part_path, &shared.save_path) {
