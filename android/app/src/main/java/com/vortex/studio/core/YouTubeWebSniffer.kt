@@ -203,10 +203,12 @@ object YouTubeWebSniffer {
 
             fun maybeFinishSoon() {
                 val hasMuxedOrHls = captured.values.any { !it.optBoolean("is_audio_only") && it.optBoolean("has_audio") }
-                val hasVideoAndAudio = captured.values.any { !it.optBoolean("is_audio_only") } &&
-                    captured.values.any { it.optBoolean("has_audio") }
-                if (hasMuxedOrHls || hasVideoAndAudio) {
+                val hasVideo = captured.values.any { !it.optBoolean("is_audio_only") }
+                val hasAudio = captured.values.any { it.optBoolean("has_audio") }
+                if (hasMuxedOrHls || (hasVideo && hasAudio)) {
                     mainHandler.postDelayed({ finishNow() }, 700)
+                } else if (hasVideo) {
+                    mainHandler.postDelayed({ finishNow() }, 2000)
                 }
             }
 
@@ -255,7 +257,7 @@ object YouTubeWebSniffer {
                 override fun run() {
                     if (finished.get()) return
                     webView.evaluateJavascript(
-                        "(function(){try{if(!window.__vortexHooked){window.__vortexHooked=1;var of=window.fetch;window.fetch=function(i){try{var u=typeof i==='string'?i:(i&&i.url);if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(u);}catch(e){}return of.apply(this,arguments);};var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(u);}catch(e){}return ox.apply(this,arguments);};}var cb=document.querySelector('form[action*=\"consent\"] button,button[aria-label*=\"Accept all\"]');if(cb)cb.click();var mp=document.getElementById('movie_player');if(mp&&mp.mute&&mp.playVideo){try{mp.mute();mp.playVideo();}catch(e){}}var v=document.querySelector('video');if(v){v.muted=true;if(v.paused){v.play().catch(function(){});var btn=document.querySelector('.ytp-large-play-button,.player-control-play-pause-icon,button[aria-label*=\"Play\"]');if(btn)btn.click();}if(v.currentSrc&&v.currentSrc.indexOf('http')===0){VortexSniffBridge.onVideoSrc(v.currentSrc);}}}catch(e){}})();",
+                        "(function(){try{if(!window.__vortexHooked){window.__vortexHooked=1;var of=window.fetch;window.fetch=function(i){try{var u=typeof i==='string'?i:(i&&i.url);if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(u);}catch(e){}return of.apply(this,arguments);};var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(u);}catch(e){}return ox.apply(this,arguments);};}if(window.performance&&performance.getEntriesByType){var entries=performance.getEntriesByType('resource');for(var i=0;i<entries.length;i++){var n=entries[i].name;if(n&&(n.indexOf('googlevideo.com/videoplayback')!==-1||n.indexOf('.m3u8')!==-1))VortexSniffBridge.onVideoSrc(n);}}var cb=document.querySelector('form[action*=\"consent\"] button,button[aria-label*=\"Accept all\"]');if(cb)cb.click();var mp=document.getElementById('movie_player');if(mp&&mp.mute&&mp.playVideo){try{mp.mute();mp.playVideo();}catch(e){}}var v=document.querySelector('video');if(v){v.muted=true;if(v.paused){v.play().catch(function(){});var btn=document.querySelector('.ytp-large-play-button,.player-control-play-pause-icon,button[aria-label*=\"Play\"]');if(btn)btn.click();}if(v.currentSrc&&v.currentSrc.indexOf('http')===0){VortexSniffBridge.onVideoSrc(v.currentSrc);}}}catch(e){}})();",
                         null,
                     )
                     mainHandler.postDelayed(this, 450)

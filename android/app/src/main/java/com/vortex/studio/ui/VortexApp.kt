@@ -688,7 +688,35 @@ private fun AddUrlDialog(
 
     if (showBrowserUnlock) {
         val captured = remember(url) { ConcurrentHashMap<String, JSONObject>() }
+        var capturedCount by remember(url) { mutableStateOf(0) }
         var delivered by remember(url) { mutableStateOf(false) }
+        fun recordAndCheck(raw: String, viewRef: WebView) {
+            val parsed = YouTubeWebSniffer.parseStreamJson(raw) ?: return
+            captured[parsed.first] = parsed.second
+            capturedCount = captured.size
+            val hasMuxedOrHls = captured.values.any { !it.optBoolean("is_audio_only") && it.optBoolean("has_audio") }
+            val hasVideo = captured.values.any { !it.optBoolean("is_audio_only") }
+            val hasAudio = captured.values.any { it.optBoolean("has_audio") }
+            if ((hasMuxedOrHls || (hasVideo && hasAudio)) && !delivered) {
+                delivered = true
+                val arr = JSONArray()
+                captured.values.forEach { arr.put(it) }
+                viewRef.postDelayed({
+                    vm.applySniffedStreams(url, arr.toString())
+                    showBrowserUnlock = false
+                }, 600)
+            } else if (hasVideo && !delivered) {
+                viewRef.postDelayed({
+                    if (!delivered && captured.isNotEmpty()) {
+                        delivered = true
+                        val arr = JSONArray()
+                        captured.values.forEach { arr.put(it) }
+                        vm.applySniffedStreams(url, arr.toString())
+                        showBrowserUnlock = false
+                    }
+                }, 1800)
+            }
+        }
         AlertDialog(
             onDismissRequest = { showBrowserUnlock = false },
             containerColor = SurfaceDark,
@@ -696,9 +724,10 @@ private fun AddUrlDialog(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Tap Play on the video below. Vortex will capture the unlocked resolutions automatically.",
+                        if (capturedCount > 0) "Captured $capturedCount stream(s) — unlocking..."
+                        else "Tap Play on the video below. Vortex will capture the unlocked resolutions automatically.",
                         fontSize = 11.sp,
-                        color = Color(0xFF94A3B8),
+                        color = if (capturedCount > 0) AccentGreen else Color(0xFF94A3B8),
                     )
                     AndroidView(
                         modifier = Modifier
@@ -707,6 +736,7 @@ private fun AddUrlDialog(
                             .clip(RoundedCornerShape(8.dp)),
                         factory = { ctx ->
                             WebView(ctx).apply {
+                                val selfWv = this
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
                                 settings.mediaPlaybackRequiresUserGesture = false
@@ -716,31 +746,38 @@ private fun AddUrlDialog(
                                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                                 }
                                 webChromeClient = WebChromeClient()
+                                addJavascriptInterface(
+                                    object {
+                                        @android.webkit.JavascriptInterface
+                                        fun onUrl(u: String) {
+                                            post { recordAndCheck(u, selfWv) }
+                                        }
+                                    },
+                                    "VortexUnlockBridge",
+                                )
                                 webViewClient = object : WebViewClient() {
                                     override fun shouldInterceptRequest(
                                         view: WebView?,
                                         request: WebResourceRequest?,
                                     ): WebResourceResponse? {
                                         val raw = request?.url?.toString() ?: return null
-                                        val parsed = YouTubeWebSniffer.parseStreamJson(raw)
-                                        if (parsed != null) {
-                                            captured[parsed.first] = parsed.second
-                                            val hasMuxedOrHls = captured.values.any { !it.optBoolean("is_audio_only") && it.optBoolean("has_audio") }
-                                            val hasVideoAndAudio = captured.values.any { !it.optBoolean("is_audio_only") } &&
-                                                captured.values.any { it.optBoolean("has_audio") }
-                                            if ((hasMuxedOrHls || hasVideoAndAudio) && !delivered) {
-                                                delivered = true
-                                                val arr = JSONArray()
-                                                captured.values.forEach { arr.put(it) }
-                                                postDelayed({
-                                                    vm.applySniffedStreams(url, arr.toString())
-                                                    showBrowserUnlock = false
-                                                }, 600)
-                                            }
+                                        if (raw.contains("googlevideo.com/videoplayback", ignoreCase = true) || raw.contains(".m3u8", ignoreCase = true)) {
+                                            post { recordAndCheck(raw, selfWv) }
                                         }
                                         return null
                                     }
                                 }
+                                val poller = object : Runnable {
+                                    override fun run() {
+                                        if (delivered) return
+                                        evaluateJavascript(
+                                            "(function(){try{if(!window.__vuHooked){window.__vuHooked=1;var of=window.fetch;window.fetch=function(i){try{var u=typeof i==='string'?i:(i&&i.url);if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexUnlockBridge.onUrl(u);}catch(e){}return of.apply(this,arguments);};var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{if(u&&(u.indexOf('googlevideo.com/videoplayback')!==-1||u.indexOf('.m3u8')!==-1))VortexUnlockBridge.onUrl(u);}catch(e){}return ox.apply(this,arguments);};}if(window.performance&&performance.getEntriesByType){var e=performance.getEntriesByType('resource');for(var i=0;i<e.length;i++){var n=e[i].name;if(n&&(n.indexOf('googlevideo.com/videoplayback')!==-1||n.indexOf('.m3u8')!==-1))VortexUnlockBridge.onUrl(n);}}var v=document.querySelector('video');if(v&&v.currentSrc&&v.currentSrc.indexOf('http')===0)VortexUnlockBridge.onUrl(v.currentSrc);}catch(e){}})();",
+                                            null,
+                                        )
+                                        postDelayed(this, 600)
+                                    }
+                                }
+                                postDelayed(poller, 800)
                                 loadUrl(YouTubeWebSniffer.buildMobileWatchUrl(url))
                             }
                         },

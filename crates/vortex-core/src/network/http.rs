@@ -184,7 +184,11 @@ pub fn probe_url(url: &str, referer: Option<&str>) -> Result<ProbeResult, String
 pub fn get_text(url: &str, referer: Option<&str>) -> Result<String, String> {
     let mut req = minreq::get(url)
         .with_header("User-Agent", DEFAULT_USER_AGENT)
+        .with_header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
         .with_header("Accept-Language", "en-US,en;q=0.9")
+        .with_header("Sec-Fetch-Dest", "document")
+        .with_header("Sec-Fetch-Mode", "navigate")
+        .with_header("Sec-Fetch-Site", "none")
         .with_timeout(12);
     if let Some(r) = referer {
         if !r.is_empty() {

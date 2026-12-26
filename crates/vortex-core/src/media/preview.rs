@@ -142,14 +142,25 @@ fn fetch_url_preview_uncached(url: &str) -> Result<MediaPreview, String> {
         }
     }
 
-    // 2. Optional yt-dlp integration for Vimeo / TikTok / Twitch / Dailymotion
-    if url.contains("vimeo.com/")
+    // 2. Optional yt-dlp integration for Facebook / Vimeo / TikTok / Twitch / Dailymotion / Instagram / X
+    if url.contains("facebook.com/")
+        || url.contains("fb.watch/")
+        || url.contains("fb.com/")
+        || url.contains("instagram.com/")
+        || url.contains("vimeo.com/")
         || url.contains("tiktok.com/")
         || url.contains("twitch.tv/")
         || url.contains("dailymotion.com/")
+        || url.contains("x.com/")
+        || url.contains("twitter.com/")
     {
         if let Some(preview) = try_yt_dlp_preview(url, &domain) {
             return Ok(preview);
+        }
+        if url.contains("facebook.com/") || url.contains("fb.watch/") || url.contains("fb.com/") {
+            if let Ok(fb_prev) = fetch_facebook_preview(url, &domain) {
+                return Ok(fb_prev);
+            }
         }
     }
 
@@ -896,6 +907,89 @@ fn is_supported_baseline_thumb(bytes: &[u8]) -> bool {
 
 fn has_ascii_alnum(s: &str) -> bool {
     s.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+fn unescape_json_url(raw: &str) -> String {
+    raw.replace("\\/", "/")
+        .replace("\\u0025", "%")
+        .replace("\\u0026", "&")
+        .replace("\\u003d", "=")
+        .replace("\\u003D", "=")
+        .replace("&amp;", "&")
+}
+
+fn extract_json_string_field(haystack: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":\"", key);
+    let idx = haystack.find(&pat)?;
+    let rest = &haystack[idx + pat.len()..];
+    let end = rest.find('"')?;
+    let val = unescape_json_url(&rest[..end]);
+    if val.starts_with("http://") || val.starts_with("https://") {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn fetch_facebook_preview(url: &str, domain: &str) -> Result<MediaPreview, String> {
+    let html = get_text(url, Some("https://www.facebook.com/"))?;
+    let title = extract_meta_content(&html, "og:title")
+        .or_else(|| extract_html_title(&html))
+        .unwrap_or_else(|| "Facebook Video".into());
+    let thumb_url = extract_meta_content(&html, "og:image");
+    let thumbnail_bytes = thumb_url
+        .as_deref()
+        .and_then(|u| get_bytes(u, Some("https://www.facebook.com/"), 2 * 1024 * 1024).ok());
+
+    let mut qualities = Vec::new();
+    for (key, label, res) in [
+        ("browser_native_hd_url", "HD MP4 (Facebook)", (1280, 720)),
+        ("playable_url_quality_hd", "HD MP4 (Facebook)", (1280, 720)),
+        ("browser_native_sd_url", "SD MP4 (Facebook)", (640, 360)),
+        ("playable_url", "SD MP4 (Facebook)", (640, 360)),
+    ] {
+        if let Some(u) = extract_json_string_field(&html, key) {
+            if !qualities.iter().any(|q: &MediaStreamQuality| q.url == u) {
+                let size = probe_url(&u, Some("https://www.facebook.com/"))
+                    .ok()
+                    .and_then(|p| p.content_length)
+                    .unwrap_or(0);
+                qualities.push(MediaStreamQuality {
+                    label: label.to_string(),
+                    resolution: res,
+                    mime_type: "video/mp4".into(),
+                    estimated_size_bytes: size,
+                    url: u,
+                    bitrate_kbps: 0,
+                    is_audio_only: false,
+                    is_hls: false,
+                    has_audio: true,
+                    audio_url: None,
+                });
+            }
+        }
+    }
+
+    if qualities.is_empty() {
+        return parse_html_video_preview(url, domain, &html);
+    }
+
+    let clean_name = format!("{}.mp4", sanitize_filename(&title));
+    Ok(MediaPreview {
+        original_url: url.to_string(),
+        kind: PreviewKind::WebVideoPage,
+        title,
+        author: Some("Facebook".into()),
+        duration_secs: None,
+        source_domain: domain.to_string(),
+        content_type: "video/mp4".into(),
+        resumable: true,
+        suggested_filename: clean_name,
+        thumbnail_url: thumb_url,
+        thumbnail_bytes,
+        qualities,
+        note: Some("Facebook video stream extracted".into()),
+    })
 }
 
 fn parse_html_video_preview(page_url: &str, domain: &str, html: &str) -> Result<MediaPreview, String> {
